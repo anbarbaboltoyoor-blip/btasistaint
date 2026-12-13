@@ -15,6 +15,7 @@ from PIL import Image
 from printbridge.app import Application, detect_ips
 from printbridge.config import Config
 from printbridge.ipp.codec import GRP_OPERATION, Op, ResponseBuilder, VT, parse_message
+from printbridge.platform_stub import StubBackend
 
 
 def tiny_png() -> bytes:
@@ -31,7 +32,9 @@ def app(tmp_path):
         output_dir=str(tmp_path / "out"),
         max_upload_mb=10,
     )
-    application = Application(cfg)
+    # حتی روی ویندوز واقعی هم از پرینتر ساختگی استفاده می‌شود
+    backend = StubBackend(tmp_path / "out")
+    application = Application(cfg, backend=backend)
     assert application.start(), application.last_error
     yield application
     application.stop()
@@ -133,7 +136,7 @@ class TestApplication:
 
     def test_stop_releases_port(self, tmp_path):
         cfg = Config(web_port=0, mdns_enabled=False, output_dir=str(tmp_path / "o"))
-        application = Application(cfg)
+        application = Application(cfg, backend=StubBackend(tmp_path / "o"))
         assert application.start()
         port = application.http.port
         application.stop()

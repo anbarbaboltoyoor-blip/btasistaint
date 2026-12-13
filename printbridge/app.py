@@ -107,9 +107,13 @@ def create_backend(config: Config) -> PrinterBackend:
 class Application:
     """کل برنامه (بدون وابستگی به GUI)."""
 
-    def __init__(self, config: Optional[Config] = None):
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        backend: Optional[PrinterBackend] = None,
+    ):
         self.config = config or Config.load()
-        self.backend = create_backend(self.config)
+        self.backend = backend or create_backend(self.config)
         self.jobs = JobManager(
             self.backend, max_upload_bytes=self.config.max_upload_mb * 1024 * 1024
         )

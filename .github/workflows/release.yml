@@ -34,7 +34,14 @@ jobs:
         shell: pwsh
         run: |
           python -m pytest tests -q --tb=short 2>&1 | Tee-Object -FilePath pytest-output.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $msg = Get-Content pytest-output.txt -Raw
+            if ($msg.Length -gt 60000) { $msg = $msg.Substring($msg.Length - 60000) }
+            $msg = $msg -replace '%','%25' -replace "`r`n",'%0A' -replace "`n",'%0A'
+            Write-Host "::error title=pytest failed::$msg"
+          }
+          exit $code
 
       # خروجی تست را در Job Summary می‌گذاریم تا از طریق API قابل خواندن باشد
       - name: Publish test log
