@@ -430,7 +430,8 @@ class WindowsBackend(PrinterBackend):
                     pen_w = max(24, horz // 80)
                     try:
                         pen = win32ui.CreatePen(win32con.PS_SOLID, pen_w, 0x000000)
-                        brush = win32ui.CreateSolidBrush(0xFFFFFF)
+                        brush = win32ui.CreateBrush()  # براش خالی
+                        brush.CreateSolidBrush(0xFFFFFF)
                         old_pen = hDC.SelectObject(pen)
                         old_brush = hDC.SelectObject(brush)
                         try:
