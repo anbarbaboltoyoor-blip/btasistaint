@@ -504,14 +504,115 @@ class WindowsBackend(PrinterBackend):
             raise PrintError(str(exc)) from exc
 
     @staticmethod
+    def _stretch_dibits(hDC, img: Image.Image, x: int, y: int,
+                        dst_w: int, dst_h: int) -> int:
+        """فراخوانی مستقیم gdi32.StretchDIBits با ctypes.
+
+        استانداردترین روش ترسیم تصویر روی پرینتر: GDI خودش تبدیل DIB
+        (۳۲بیت) به فرمت دستگاه (۸بیت/تک‌رنک/...) را انجام می‌دهد.
+        pywin32 این متد را ارائه نمی‌دهد؛ با ctypes از DLL صدا می‌زنیم.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        src_w, src_h = img.size
+        # BGRX کم‌اهمیت (X) — ترتیب استاندارد DIB ویندوز
+        bits = img.tobytes("raw", "BGRX")
+        buf = ctypes.create_string_buffer(bits, len(bits))
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", ctypes.c_long),
+                ("biHeight", ctypes.c_long),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class BITMAPINFO(ctypes.Structure):
+            _fields_ = [
+                ("bmiHeader", BITMAPINFOHEADER),
+                ("bmiColors", wintypes.DWORD * 4),
+            ]
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = src_w
+        bmi.bmiHeader.biHeight = -src_h  # بالا-به-پایین
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        bmi.bmiHeader.biSizeImage = src_w * src_h * 4
+
+        gdi32 = ctypes.windll.gdi32
+        fn = gdi32.StretchDIBits
+        fn.argtypes = [
+            ctypes.c_void_p,  # HDC
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # x, y, cx, cy
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # src rect
+            ctypes.c_void_p,  # lpvBits
+            ctypes.c_void_p,  # lpbmi
+            wintypes.UINT,    # iUsage
+            wintypes.DWORD,   # rop
+        ]
+        fn.restype = ctypes.c_int
+        return int(
+            fn(
+                hDC.GetSafeHdc(),
+                x, y, dst_w, dst_h,
+                0, 0, src_w, src_h,
+                buf, ctypes.byref(bmi),
+                0,           # DIB_RGB_COLORS
+                0x00CC0020,  # SRCCOPY
+            )
+        )
+
+    @staticmethod
+    def _verify_draw(hDC, img: Image.Image, x: int, y: int,
+                     dst_w: int, dst_h: int) -> str:
+        """«match» = جای جوهر نشسته؛ «mismatch» = سفید مانده؛ «unknown» = ناخوانا."""
+        src_w, src_h = img.size
+        checked = matched = 0
+        for fx in (0.2, 0.35, 0.5, 0.65, 0.8):
+            for fy in (0.2, 0.35, 0.5, 0.65, 0.8):
+                sx = int(src_w * fx)
+                sy = int(src_h * fy)
+                try:
+                    exp = img.getpixel((sx, sy))
+                except Exception:  # noqa: BLE001
+                    continue
+                if sum(exp) > 600:  # پیکسل روشنِ منبع قابل استفاده نیست
+                    continue
+                dx = x + int((sx + 0.5) * dst_w / src_w)
+                dy = y + int((sy + 0.5) * dst_h / src_h)
+                try:
+                    act = hDC.GetPixel(dx, dy)
+                except Exception:  # noqa: BLE001
+                    return "unknown"
+                if act in (-1, 0xFFFFFFFF):  # CLR_INVALID
+                    return "unknown"
+                act_rgb = (act & 0xFF, (act >> 8) & 0xFF, (act >> 16) & 0xFF)
+                checked += 1
+                if sum(act_rgb) <= 690:  # غیرسفید = جوهر نشسته
+                    matched += 1
+        if checked == 0:
+            return "unknown"
+        return "match" if matched > 0 else "mismatch"
+
+    @staticmethod
     def _draw_image(hDC, img: Image.Image, area_w: int, area_h: int,
                     margin: int) -> None:
         """تصویر را با حفظ نسبت ابعاد در ناحیه‌ی چاپ می‌کشد.
 
-        منبع باید در DC سازگار با **صفحه** ساخته شود (نه پرینتر): در
-        پرینترهای تک‌رنک/کم‌رنگ، انتخاب bitmap سازگار صفحه در DC سازگار
-        پرینتر شکست می‌خورد و صفحه سفید چاپ می‌شد. تبدیل فرمت هنگام
-        StretchBlt روی خود GDI انجام می‌شود.
+        مسیر اصلی: StretchDIBits مستقیم gdi32 (روی پرینترهای ۸ بیت/تک‌رنک
+        مانند HP LaserJetهای قدیمی هم کار می‌کند — علت چاپ سفید). اگر ننشست،
+        با پشتیبان‌ها ادامه می‌دهیم و در نهایت خطا می‌دهیم به‌جای چاپ سفید.
         """
         import io
 
@@ -529,24 +630,63 @@ class WindowsBackend(PrinterBackend):
         dst_h = max(1, int(src_h * scale))
         x = margin + (area_w - dst_w) // 2
         y = margin + (area_h - dst_h) // 2
+        rect = f"({x},{y},{dst_w}x{dst_h})"
 
-        # بهترین حالت کشیدن + پالت برای درایورهای کم‌رنگ
-        try:
-            win32gui.SetStretchBltMode(hDC.GetSafeHdc(), win32con.COLORONCOLOR)
-        except Exception:
-            pass
         try:
             hDC.RealizePalette()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
-        bmp = win32ui.CreateBitmap()
-        # داده‌ی RGB خام بدون هدر — LoadPPMFile خودش برعکس‌سازی می‌کند
-        bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
-        src_dc = hDC.CreateCompatibleDC()  # بدون آرگومان → سازگار با صفحه
+        def insurance_paint() -> None:
+            """ترسیم دوم با Paint (بیمه — محتوا یکسان، بی‌اثر نیست)."""
+            try:
+                b = win32ui.CreateBitmap()
+                b.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+                try:
+                    b.Paint(
+                        hDC,
+                        (x, y, x + dst_w, y + dst_h),
+                        (0, 0, src_w, src_h),
+                        win32con.SRCCOPY,
+                    )
+                finally:
+                    try:
+                        win32gui.DeleteObject(b.GetHandle())
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ---------- مسیر اصلی: StretchDIBits ----------
+        try:
+            ret = WindowsBackend._stretch_dibits(hDC, img, x, y, dst_w, dst_h)
+            WindowsBackend._log_line(f"STRETCHDIBITS ret={ret} rect={rect}")
+            if ret != 0:
+                verdict = WindowsBackend._verify_draw(hDC, img, x, y, dst_w, dst_h)
+                if verdict in ("match", "unknown"):
+                    if verdict == "unknown":
+                        insurance_paint()
+                    WindowsBackend._log_line(
+                        f"DRAW method=stretchdibits verdict={verdict} rect={rect}"
+                    )
+                    return
+                WindowsBackend._log_line(
+                    f"DRAW stretchdibits verdict=mismatch → fallback"
+                )
+        except Exception as exc:  # noqa: BLE001
+            WindowsBackend._log_line(f"STRETCHDIBITS ERR {exc!r} rect={rect}")
+
+        # ---------- پشتیبان‌ها: StretchBlt سپس Paint ----------
         drawn = False
         method = "?"
+        bmp = win32ui.CreateBitmap()
+        bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+        src_dc = hDC.CreateCompatibleDC()  # بدون آرگومان → سازگار با صفحه
         try:
+            try:
+                win32gui.SetStretchBltMode(hDC.GetSafeHdc(), win32con.COLORONCOLOR)
+            except Exception:  # noqa: BLE001
+                pass
             old = src_dc.SelectObject(bmp)
             try:
                 hDC.StretchBlt(
@@ -561,7 +701,7 @@ class WindowsBackend(PrinterBackend):
                 if old is not None:
                     src_dc.SelectObject(old)
         except Exception as exc:  # noqa: BLE001
-            # پشتیبان: مسیر Paint اگر StretchBlt در درایوری شکست خورد
+            WindowsBackend._log_line(f"STRETCHBLT ERR {exc!r}")
             try:
                 bmp.Paint(
                     hDC,
@@ -571,53 +711,31 @@ class WindowsBackend(PrinterBackend):
                 )
                 drawn = True
                 method = "paint-fallback"
-            except Exception:
-                WindowsBackend._log_line(f"DRAW fail stretchblt={exc!r}")
+            except Exception as exc2:  # noqa: BLE001
+                WindowsBackend._log_line(f"PAINT ERR {exc2!r}")
                 raise PrintError(
-                    f"کشیدن تصویر روی پرینتر ناموفق بود: {exc}"
-                ) from exc
+                    f"کشیدن تصویر روی پرینتر ناموفق بود: {exc2}"
+                ) from exc2
         finally:
             try:
                 src_dc.DeleteDC()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
-            # PyCBitmap متد DeleteObject ندارد؛ از win32gui استفاده می‌کنیم
             try:
                 win32gui.DeleteObject(bmp.GetHandle())
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         if not drawn:
             raise PrintError("کشیدن تصویر روی پرینتر ناموفق بود")
 
-        # بیمه: ترسیم دوم با Paint — اگر مسیر اول روی درایوری بی‌اثر بود
-        try:
-            bmp2 = win32ui.CreateBitmap()
-            bmp2.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
-            try:
-                bmp2.Paint(
-                    hDC,
-                    (x, y, x + dst_w, y + dst_h),
-                    (0, 0, src_w, src_h),
-                    win32con.SRCCOPY,
-                )
-                method += "+paint"
-            finally:
-                try:
-                    win32gui.DeleteObject(bmp2.GetHandle())
-                except Exception:  # noqa: BLE001
-                    pass
-        except Exception:  # noqa: BLE001
-            pass
+        insurance_paint()
 
-        # خواندن برگشتی برای لاگ تشخیصی (بعضی درایورها پشتیبانی نمی‌کنند)
-        try:
-            c = hDC.GetPixel(x + max(1, dst_w // 2), y + max(1, dst_h // 2))
-            WindowsBackend._log_line(
-                f"DRAW method={method} rect=({x},{y},{dst_w}x{dst_h}) "
-                f"readback=0x{c & 0xFFFFFFFF:08X}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            WindowsBackend._log_line(
-                f"DRAW method={method} rect=({x},{y},{dst_w}x{dst_h}) "
-                f"readback=ERR {exc}"
+        verdict = WindowsBackend._verify_draw(hDC, img, x, y, dst_w, dst_h)
+        WindowsBackend._log_line(
+            f"DRAW method={method}+insurance verdict={verdict} rect={rect}"
+        )
+        if verdict == "mismatch":
+            raise PrintError(
+                "محتوا روی پرینتر ننشست (پرینتر/درایور شما این روش ترسیم را "
+                "پشتیبانی نمی‌کند). جزئیات در %TEMP%\\printbridge-print.log"
             )
