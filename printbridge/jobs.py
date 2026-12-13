@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -10,6 +12,20 @@ from typing import Optional
 
 from .platform_base import JobCanceled, PrinterBackend, PrintError
 from .render import render_document
+
+logger = logging.getLogger("printbridge.jobs")
+
+
+def _log(msg: str) -> None:
+    """ثبت گذار وضعیت کارها — در ویندوز در لاگ میدانیِ مشترک هم می‌نویسد."""
+    logger.info(msg)
+    if sys.platform == "win32":
+        try:
+            from .platform_win import WindowsBackend
+
+            WindowsBackend._log_line(f"JOB {msg}")
+        except Exception:  # noqa: BLE001
+            pass
 
 # وضعیت‌های کار (IPP job-state): 3=pending 4=pending-held 5=processing
 # 9=completed 8=aborted 7=canceled
@@ -150,6 +166,7 @@ class JobManager:
             self._next_id += 1
             self._register(job)
         self._queue.put(job)
+        _log(f"job={job.id} queued source={source} printer={printer}")
         return job
 
     def create(
@@ -276,7 +293,18 @@ class JobManager:
                 continue
             if job.status == STATE_CANCELED:  # لغو شده قبل از شروع
                 continue
-            self._run_job(job)
+            # هیچ خطایی از _run_job نباید کارگر را بکشد؛ وگرنه همین کار و هم
+            # همهٔ کارهای بعدی برای همیشه در «در صف/در حال چاپ» می‌مانند
+            try:
+                self._run_job(job)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("کارگر: _run_job برای کار %s شکست خورد", job.id)
+                _log(f"WORKER-CRASH job={job.id} err={exc!r}")
+                with self._lock:
+                    if job.status not in TERMINAL_STATES:
+                        job.status = STATE_ERROR
+                        job.error = f"خطای پردازش صف چاپ: {exc}"
+                        job.finished_at = time.time()
 
     def _run_job(self, job: Job) -> None:
         cancel_event = threading.Event()
@@ -287,6 +315,7 @@ class JobManager:
             job.status = STATE_PRINTING
             job.started_at = time.time()
             self._cancel_events[job.id] = cancel_event
+        _log(f"job={job.id} printing printer={job.printer}")
 
         last_progress = [time.time()]
         outcome: dict = {}
@@ -348,9 +377,14 @@ class JobManager:
                     "احتمالاً دیالوگ پنهان درایور پرینتر باز شده است"
                 )
                 job.finished_at = time.time()
-            elif not printer_thread.is_alive() and not self._stopping:
+            elif not printer_thread.is_alive():
+                # نخ چاپ تمام شده ⇒ نتیجه قطعی است (حتی هنگام خاموش‌شدن)
                 job.status = outcome.get("status", STATE_ERROR)
                 if outcome.get("error"):
                     job.error = outcome["error"]
                 job.finished_at = time.time()
             self._cancel_events.pop(job.id, None)
+        _log(
+            f"job={job.id} {job.status}"
+            + (f" err={job.error}" if job.error else "")
+        )

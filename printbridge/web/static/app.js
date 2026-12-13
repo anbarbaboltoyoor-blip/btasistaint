@@ -326,6 +326,16 @@ function init() {
     loadStatus();
   }, 2500);
   setInterval(loadPrinters, 15000);
+  // اندروید تایمرها را در پس‌زمینه متوقف می‌کند — با بازگشت به صفحه تازه کن
+  const refreshAll = () => {
+    loadJobs();
+    loadStatus();
+    loadPrinters();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshAll();
+  });
+  window.addEventListener("focus", refreshAll);
 }
 
 document.addEventListener("DOMContentLoaded", init);
