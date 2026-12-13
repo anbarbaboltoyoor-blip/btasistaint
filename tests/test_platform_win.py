@@ -66,16 +66,27 @@ def test_gdi_create_printer_dc_and_draw():
 
         mem = hDC.CreateCompatibleDC()
         try:
+            img = Image.new("RGB", (16, 16), (255, 0, 0))
+
+            # پروب ۱: LoadPPMFile باید بایت255 (قرمز) در بیت‌ها بگذارد
+            import io
+            probe = win32ui.CreateBitmap()
+            probe.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (16, 16))
+            probe_bits = probe.GetBitmapBits()
+            assert any(b == 255 for b in probe_bits), "LoadPPMFile:255 in bits not found"
+            win32gui.DeleteObject(probe.GetHandle())
+
+            # پروب ۲: Paint باید قرمز را روی DC هدف بنشاند
             bmp = win32ui.CreateBitmap()
             bmp.CreateCompatibleBitmap(mem, 16, 16)
             old = mem.SelectObject(bmp)
             try:
-                img = Image.new("RGB", (16, 16), (255, 0, 0))
                 WindowsBackend._draw_image(mem, img, 16, 16, 0)
                 color = mem.GetPixel(1, 1)
-                assert color & 0xFF == 255        # قرمز
-                assert (color >> 8) & 0xFF == 0   # سبز
-                assert (color >> 16) & 0xFF == 0  # آبی
+                assert color == 0x000000FF, (
+                    f"expected red 0x000000FF, got 0x{color:08X}; "
+                    f"bitspix={mem.GetDeviceCaps(win32con.BITSPIXEL)}"
+                )
             finally:
                 mem.SelectObject(old)
                 try:
