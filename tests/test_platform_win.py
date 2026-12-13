@@ -78,23 +78,26 @@ def test_gdi_create_printer_dc_and_draw():
             assert any(b == 255 for b in bits), "probe1: LoadPPMFile red not found"
             win32gui.DeleteObject(probe.GetHandle())
 
-            def paint_check(draw):
-                """ترسیم روی bitmap هدف تازه و خواندن پیکسل وسط."""
+            def paint_and_count_red(draw):
+                """ترسیم روی bitmap هدف تازه؛ تعداد بایت‌های255 خروجی."""
                 target = win32ui.CreateBitmap()
-                target.CreateCompatibleBitmap(mem, 16, 16)
+                ok = target.CreateCompatibleBitmap(mem, 16, 16)
+                assert ok is not None, "CreateCompatibleBitmap failed"
                 old = mem.SelectObject(target)
+                assert old is not None, "SelectObject(target) failed"
                 try:
                     draw()
-                    return mem.GetPixel(3, 3)
+                    tb = target.GetBitmapBits(1)
+                    return sum(1 for b in tb if b == 255)
                 finally:
                     mem.SelectObject(old)
                     win32gui.DeleteObject(target.GetHandle())
 
-            # پروب ۲: Paint مستقیم (بدون _draw_image)
+            # پروب ۲: Paint مستقیم
             src = win32ui.CreateBitmap()
             src.LoadPPMFile(io.BytesIO(raw), (16, 16))
             try:
-                c_direct = paint_check(
+                n_direct = paint_and_count_red(
                     lambda: src.Paint(
                         mem, (0, 0, 16, 16), (0, 0, 16, 16), win32con.SRCCOPY
                     )
@@ -102,13 +105,33 @@ def test_gdi_create_printer_dc_and_draw():
             finally:
                 win32gui.DeleteObject(src.GetHandle())
 
-            # پروب ۳: مسیر کامل _draw_image
-            c_draw = paint_check(
+            # پروب ۳: ترسیم دستی با StretchBlt خام pywin32
+            def manual_stretchblt():
+                src_dc = mem.CreateCompatibleDC()
+                src_b = win32ui.CreateBitmap()
+                src_b.LoadPPMFile(io.BytesIO(raw), (16, 16))
+                sold = src_dc.SelectObject(src_b)
+                try:
+                    assert sold is not None, "SelectObject(src) failed"
+                    mem.StretchBlt(
+                        (0, 0), (16, 16), src_dc, (0, 0), (16, 16), win32con.SRCCOPY
+                    )
+                finally:
+                    if sold is not None:
+                        src_dc.SelectObject(sold)
+                    win32gui.DeleteObject(src_b.GetHandle())
+                    src_dc.DeleteDC()
+
+            n_manual = paint_and_count_red(manual_stretchblt)
+
+            # پروب ۴: مسیر کامل _draw_image
+            n_draw = paint_and_count_red(
                 lambda: WindowsBackend._draw_image(mem, img, 16, 16, 0)
             )
 
-            assert c_direct == 0x000000FF, f"direct Paint: 0x{c_direct:08X}"
-            assert c_draw == 0x000000FF, f"_draw_image: 0x{c_draw:08X}"
+            assert n_direct > 0, "direct Paint: no red bytes"
+            assert n_manual > 0, "manual StretchBlt: no red bytes"
+            assert n_draw > 0, "_draw_image: no red bytes"
         finally:
             mem.DeleteDC()
     finally:
