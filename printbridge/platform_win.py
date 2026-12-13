@@ -54,12 +54,7 @@ class WindowsBackend(PrinterBackend):
 
         result: list[PrinterInfo] = []
         for item in raw_list:
-            if isinstance(item, dict):
-                name = item.get("pName") or item.get("name") or ""
-            elif isinstance(item, (tuple, list)) and len(item) > 1:
-                name = item[1]
-            else:
-                name = str(item)
+            name = self._item_name(item)
             if not name:
                 continue
             status, status_text = self._printer_status(name)
@@ -72,6 +67,29 @@ class WindowsBackend(PrinterBackend):
                 )
             )
         return result
+
+    @staticmethod
+    def _item_name(item: object) -> str:
+        """استخراج نام پرینتر از خروجی EnumPrinters.
+
+        سطح ۲ → دیکشنری PRINTER_INFO_2 با کلید `pPrinterName`
+        سطح ۱ → تاپل (flags, description, name, comment) با نام در ایندکس ۲
+        """
+        if isinstance(item, dict):
+            for key in ("pPrinterName", "pName", "Name", "name"):
+                value = item.get(key)
+                if value:
+                    return str(value)
+            return ""
+        if isinstance(item, (tuple, list)):
+            if len(item) >= 4:
+                return str(item[2] or "")
+            if len(item) > 1:
+                return str(item[1] or "")
+            if len(item) == 1:
+                return str(item[0] or "")
+            return ""
+        return str(item or "")
 
     def _printer_status(self, name: str) -> tuple[str, str]:
         import win32print
