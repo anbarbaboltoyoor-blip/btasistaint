@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1d4ed8">
+<title>پرینت‌بریج — چاپ از اندروید</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">🖨️</span>
+    <div>
+      <h1>پرینت‌بریج</h1>
+      <p class="sub">اشتراک پرینتر ویندوز در شبکه</p>
+    </div>
+  </div>
+  <div class="status-pill" id="statusPill">
+    <span class="dot" id="statusDot"></span>
+    <span id="statusText">در حال اتصال…</span>
+  </div>
+</header>
+
+<main>
+  <!-- پرینترها -->
+  <section class="card">
+    <div class="card-head">
+      <h2>پرینترها</h2>
+      <span class="badge" id="printerCount"></span>
+    </div>
+    <div id="printers" class="printer-list">
+      <p class="muted">در حال بارگذاری…</p>
+    </div>
+  </section>
+
+  <!-- چاپ -->
+  <section class="card">
+    <div class="card-head"><h2>چاپ</h2></div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="file" role="tab">فایل</button>
+      <button class="tab" data-tab="text" role="tab">متن</button>
+    </div>
+
+    <div id="tab-file" class="tab-pane">
+      <label class="file-box" for="fileInput">
+        <input type="file" id="fileInput"
+               accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.bmp,.txt,.text,application/pdf,image/*,text/plain">
+        <span class="file-title" id="fileTitle">انتخاب فایل</span>
+        <span class="file-hint">PDF، عکس یا متن — حداکثر <span id="maxUpload"></span></span>
+      </label>
+    </div>
+
+    <div id="tab-text" class="tab-pane" hidden>
+      <textarea id="textInput" rows="6"
+        placeholder="متن را اینجا بنویسید… (فارسی و انگلیسی)"></textarea>
+    </div>
+
+    <div class="controls">
+      <label class="field">
+        <span>کیفیت</span>
+        <select id="quality">
+          <option value="draft">پیش‌نویس</option>
+          <option value="normal" selected>معمولی</option>
+          <option value="high">بالا</option>
+        </select>
+      </label>
+      <button id="printBtn" class="btn primary" disabled>چاپ</button>
+    </div>
+
+    <p id="printMsg" class="msg" hidden></p>
+  </section>
+
+  <!-- صف چاپ -->
+  <section class="card">
+    <div class="card-head">
+      <h2>صف چاپ</h2>
+      <button id="refreshBtn" class="btn ghost small">تازه‌سازی</button>
+    </div>
+    <div id="jobs" class="job-list">
+      <p class="muted">هنوز کاری ثبت نشده است.</p>
+    </div>
+  </section>
+
+  <!-- اتصال و راهنما -->
+  <section class="card">
+    <div class="card-head"><h2>اتصال و راهنما</h2></div>
+    <ul id="urlList" class="url-list"></ul>
+    <p class="mono ltr" id="ippUri"></p>
+
+    <details class="help">
+      <summary>چطور با گوشی اندروید چاپ کنم؟</summary>
+      <ol>
+        <li>گوشی و این کامپیوتر به <b>یک شبکه‌ی وای‌فای</b> وصل باشند.</li>
+        <li>در اندروید بروید به <b>تنظیمات ← اتصال دستگاه‌ها ← چاپ</b>
+            (یا «Connected devices → Printing»).</li>
+        <li><b>سرویس چاپ پیش‌فرض</b> (Default Print Service) را باز کنید و چند ثانیه صبر کنید
+            تا پرینتر <b>PrintBridge</b> پیدا شود.</li>
+        <li>حالا از هر برنامه‌ای (گالری، فایل‌ها، مرورگر، تلگرام…) گزینهٔ
+            <b>چاپ</b> را بزنید و PrintBridge را انتخاب کنید.</li>
+      </ol>
+      <p class="muted">
+        اگر پیدا نشد: فایروال ویندوز را برای این برنامه مجاز کنید، مطمئن شوید گوشی
+        حالت «همگانی‌سازی/AP Isolation» مودم فعال نیست، و اپ چاپ اندروید به‌روز باشد.
+      </p>
+    </details>
+  </section>
+</main>
+
+<footer>پرینت‌بریج نسخهٔ <span id="version">—</span> · چاپ مستقیم از اندروید به پرینتر ویندوز</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

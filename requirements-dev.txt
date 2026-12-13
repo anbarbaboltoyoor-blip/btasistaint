@@ -1,0 +1,4 @@
+# وابستگی‌های توسعه و تست
+-r requirements.txt
+pytest>=8.0
+fpdf2>=2.7

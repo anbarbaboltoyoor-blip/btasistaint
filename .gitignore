@@ -1,0 +1,16 @@
+# محیط مجازی و ابزارها
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
+# خروجی‌های اجرای برنامه
+printbridge-output/
+*.log
+
+# بیلد PyInstaller
+build/
+dist/
+*.egg-info/

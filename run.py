@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""نقطه‌ی ورود پرینت‌بریج — اجرا با پنجره‌ی ویندوز یا حالت سرور."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import traceback
+
+
+def _write_crash_log() -> None:
+    """در نسخه‌ی فشرده‌شده (بدون کنسول) خطاها را در فایل بنویس."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    log = Path(tempfile.gettempdir()) / "printbridge-crash.log"
+    try:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("---- crash ----\n")
+            fh.write(traceback.format_exc())
+    except OSError:
+        pass
+    if getattr(sys, "frozen", False):
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(
+                "پرینت‌بریج",
+                f"خطای غیرمنتظره رخ داد.\nجزئیات در فایل زیر ذخیره شد:\n{log}",
+            )
+            root.destroy()
+        except Exception:
+            pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="printbridge",
+        description="پرینت‌بریج — اشتراک پرینتر ویندوز در شبکه برای اندروید",
+    )
+    parser.add_argument("--port", type=int, default=None, help="پورت سرور وب/IPP")
+    parser.add_argument(
+        "--no-gui", action="store_true", help="بدون پنجره (حالت سرور)"
+    )
+    parser.add_argument(
+        "--no-mdns", action="store_true", help="غیرفعال‌کردن کشف خودکار mDNS"
+    )
+    parser.add_argument(
+        "--no-autostart", action="store_true",
+        help="سرور را خودکار شروع نکن (فقط در حالت سرور)",
+    )
+    args = parser.parse_args()
+
+    from printbridge.app import Application
+    from printbridge.config import Config
+
+    config = Config.load()
+    if args.port:
+        config.web_port = args.port
+    if args.no_mdns:
+        config.mdns_enabled = False
+
+    app = Application(config)
+
+    if args.no_gui:
+        if not args.no_autostart and not app.start():
+            print(f"خطا: {app.last_error}", file=sys.stderr)
+            return 1
+        print("\n".join(app.info_lines()), flush=True)
+        print("برای توقف، Ctrl+C بزنید.", flush=True)
+        try:
+            import time
+
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            app.stop()
+        return 0
+
+    try:
+        from printbridge.gui import run as run_gui
+    except ImportError as exc:
+        print(
+            f"هشدار: رابط گرافیکی در دسترس نیست ({exc})؛ حالت سرور اجرا می‌شود.",
+            file=sys.stderr,
+        )
+        if not app.start():
+            print(f"خطا: {app.last_error}", file=sys.stderr)
+            return 1
+        print("\n".join(app.info_lines()))
+        try:
+            import time
+
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            app.stop()
+        return 0
+
+    try:
+        run_gui(app)
+    except Exception:
+        _write_crash_log()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
