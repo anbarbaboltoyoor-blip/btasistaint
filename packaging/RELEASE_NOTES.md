@@ -4,6 +4,10 @@
 
 ## تغییرات
 
+- **v1.0.5** — رفع خطای `'PyCDC' object has no attribute 'CreateDC'` هنگام چاپ با پرینتر واقعی:
+  - استفاده از API درست pywin32 (`CreatePrinterDC` به‌جای `CreateDC`)
+  - رسم صفحات با `LoadPPMFile` + `Paint` (چون `StretchDIBits` هم روی PyCDC نیست)
+  - تست GDI واقعی روی runner ویندوز به CI اضافه شد (با راستی‌آزمایی رنگ پیکسل)
 - **v1.0.4** — رفع گیرکردن کار چاپ در حالت «در حال چاپ»:
   - پرینترهای مجازی مثل **Microsoft Print to PDF** دیگر دیالوگ ذخیره باز نمی‌کنند؛
     فایل PDF در پوشه `printbridge-output` ذخیره و پنجره‌ی آن در اکسپلورر باز می‌شود

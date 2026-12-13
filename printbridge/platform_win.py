@@ -266,18 +266,12 @@ class WindowsBackend(PrinterBackend):
 
         doc_started = False
         aborted = False
-        stretch_style = None  # تشخیص امضای درست StretchDIBits
         try:
             try:
                 hDC.StartDoc(job_name)
             except Exception:
                 hDC.StartDoc((job_name, None))
             doc_started = True
-
-            try:
-                hDC.SetStretchBltMode(win32con.HALFTONE)
-            except Exception:
-                pass
 
             # ناحیه‌ی چاپ‌پذیر (پیکسل)
             try:
@@ -299,9 +293,7 @@ class WindowsBackend(PrinterBackend):
                         raise JobCanceled()
                     hDC.StartPage()
                     try:
-                        stretch_style = self._draw_image(
-                            hDC, page, area_w, area_h, margin, stretch_style
-                        )
+                        self._draw_image(hDC, page, area_w, area_h, margin)
                     finally:
                         hDC.EndPage()
                     printed += 1
@@ -343,39 +335,31 @@ class WindowsBackend(PrinterBackend):
 
     @staticmethod
     def _create_printer_dc(hDC, printer_name: str) -> bool:
-        """ساخت DC پرینتر با چند امکان امضای pywin32."""
-        attempts = (
-            ("Win32", printer_name, None),
-            (None, printer_name, None),
-        )
-        last_exc: Optional[Exception] = None
-        for args in attempts:
-            try:
-                hDC.CreateDC(*args)
-                return True
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
+        """ساخت DC پرینتر — در pywin32 متد CreateDC نیست؛ CreatePrinterDC درست است."""
         try:
-            hDC.CreateDC(printer_name)
+            hDC.CreatePrinterDC(printer_name)
             return True
         except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-        if last_exc:
-            raise PrintError(str(last_exc))
-        return False
+            raise PrintError(str(exc)) from exc
 
     @staticmethod
     def _draw_image(hDC, img: Image.Image, area_w: int, area_h: int,
-                    margin: int, style) -> object:
-        """تصویر را با حفظ نسبت ابعاد در ناحیه‌ی چاپ می‌کشد."""
-        import struct
+                    margin: int) -> None:
+        """تصویر را با حفظ نسبت ابعاد در ناحیه‌ی چاپ می‌کشد.
+
+        pywin32 روی PyCDC متد StretchDIBits ندارد؛ از LoadPPMFile + Paint
+        (که در C از PaintDDB استفاده می‌کند) استفاده می‌کنیم.
+        """
+        import io
 
         import win32con
+        import win32gui
+        import win32ui
 
         img = img.convert("RGB")
         src_w, src_h = img.size
         if src_w <= 0 or src_h <= 0:
-            return style
+            return
 
         scale = min(area_w / src_w, area_h / src_h)
         dst_w = max(1, int(src_w * scale))
@@ -383,31 +367,19 @@ class WindowsBackend(PrinterBackend):
         x = margin + (area_w - dst_w) // 2
         y = margin + (area_h - dst_h) // 2
 
-        bits = img.tobytes("raw", "BGRX")
-        # BITMAPINFOHEADER با ارتفاع منفی (top-down)
-        bmi = struct.pack(
-            "<IiiHHIIiiII",
-            40, src_w, -src_h, 1, 32, 0, 0, 0, 0, 0, 0,
-        )
-
-        if style in (12, None):
+        bmp = win32ui.CreateBitmap()
+        # داده‌ی RGB خام بدون هدر — LoadPPMFile خودش برعکس‌سازی و ۳۲بیت‌سازی می‌کند
+        bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+        try:
+            bmp.Paint(
+                hDC,
+                (x, y, x + dst_w, y + dst_h),
+                (0, 0, src_w, src_h),
+                win32con.SRCCOPY,
+            )
+        finally:
+            # PyCBitmap متد DeleteObject ندارد؛ از win32gui استفاده می‌کنیم
             try:
-                hDC.StretchDIBits(
-                    x, y, dst_w, dst_h,
-                    0, 0, src_w, src_h,
-                    bits, bmi, win32con.DIB_RGB_COLORS, win32con.SRCCOPY,
-                )
-                return 12
-            except TypeError:
-                pass
+                win32gui.DeleteObject(bmp.GetHandle())
             except Exception:
                 pass
-        try:
-            hDC.StretchDIBits(
-                x, y, dst_w, dst_h,
-                0, 0, src_w, src_h,
-                bits, bmi, win32con.SRCCOPY,
-            )
-            return 11
-        except Exception as exc:
-            raise PrintError(f"کشیدن تصویر روی پرینتر ناموفق بود: {exc}") from exc
