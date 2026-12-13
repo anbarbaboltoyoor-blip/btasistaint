@@ -8,6 +8,29 @@ import sys
 import traceback
 
 
+def _say(msg: str) -> None:
+    """چاپ امن (در نسخه‌ی بدون کنسول، stdout ممکن است None باشد)."""
+    out = sys.stdout
+    if out is None:
+        return
+    try:
+        print(msg, flush=True)
+    except Exception:
+        pass
+
+
+def _err(msg: str) -> None:
+    """چاپ خطا روی stderr (با fallback به stdout)."""
+    err = sys.stderr
+    if err is not None:
+        try:
+            print(msg, file=err, flush=True)
+            return
+        except Exception:
+            pass
+    _say(msg)
+
+
 def _write_crash_log() -> None:
     """در نسخه‌ی فشرده‌شده (بدون کنسول) خطاها را در فایل بنویس."""
     import os
@@ -68,10 +91,10 @@ def main() -> int:
 
     if args.no_gui:
         if not args.no_autostart and not app.start():
-            print(f"خطا: {app.last_error}", file=sys.stderr)
+            _err(f"خطا: {app.last_error}")
             return 1
-        print("\n".join(app.info_lines()), flush=True)
-        print("برای توقف، Ctrl+C بزنید.", flush=True)
+        _say("\n".join(app.info_lines()))
+        _say("برای توقف، Ctrl+C بزنید.")
         try:
             import time
 
@@ -86,14 +109,13 @@ def main() -> int:
     try:
         from printbridge.gui import run as run_gui
     except ImportError as exc:
-        print(
-            f"هشدار: رابط گرافیکی در دسترس نیست ({exc})؛ حالت سرور اجرا می‌شود.",
-            file=sys.stderr,
+        _err(
+            f"هشدار: رابط گرافیکی در دسترس نیست ({exc})؛ حالت سرور اجرا می‌شود."
         )
         if not app.start():
-            print(f"خطا: {app.last_error}", file=sys.stderr)
+            _err(f"خطا: {app.last_error}")
             return 1
-        print("\n".join(app.info_lines()))
+        _say("\n".join(app.info_lines()))
         try:
             import time
 

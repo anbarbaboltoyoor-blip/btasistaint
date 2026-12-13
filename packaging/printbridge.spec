@@ -4,18 +4,37 @@
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_all
+
 ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 — SPECPATH توسط PyInstaller
 
 block_cipher = None
 
+# جمع‌آوری کامل بسته‌هایی که فایل داده/کتابخانه‌ی غیرپایتونی دارند
+# (مثلاً pypdfium2_raw/pdfium.dll و ماژول‌های کامپایل‌شده‌ی bidi)
+extra_datas = []
+extra_binaries = []
+extra_hiddenimports = []
+for _pkg in (
+    "pypdfium2",
+    "pypdfium2_raw",
+    "pypdfium2_cfg",
+    "bidi",
+    "arabic_reshaper",
+):
+    _d, _b, _h = collect_all(_pkg)
+    extra_datas += _d
+    extra_binaries += _b
+    extra_hiddenimports += _h
+
 a = Analysis(
     [str(ROOT / "run.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=extra_binaries,
     datas=[
         # فایل‌های رابط وب
         (str(ROOT / "printbridge" / "web" / "static"), "printbridge/web/static"),
-    ],
+    ] + extra_datas,
     hiddenimports=[
         "arabic_reshaper",
         "bidi.algorithm",
@@ -26,7 +45,7 @@ a = Analysis(
         "qrcode.image.styledpil",
         "qrcode.image.styles.moduledrawers",
         "PIL.ImageTk",
-    ],
+    ] + extra_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
