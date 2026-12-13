@@ -178,6 +178,10 @@ class Gui:
             btn_row, text=fa("تازه‌سازی"), width=10, relief="flat",
             padx=8, pady=4, command=self._refresh_printers,
         ).pack(side="right")
+        tk.Button(
+            btn_row, text=fa("چاپ آزمایشی"), width=13, relief="flat",
+            padx=8, pady=4, command=self._on_test_print,
+        ).pack(side="right", padx=(0, 6))
 
         # --- تنظیمات ---
         settings = tk.LabelFrame(
@@ -287,6 +291,55 @@ class Gui:
             )
             return
         self.app.open_web()
+
+    def _on_test_print(self) -> None:
+        """چاپ صفحه‌ی آزمایشی (کادر+متن برداری + تصویر) با لاگ تشخیصی."""
+        if sys.platform != "win32":
+            messagebox.showinfo(
+                f"{APP_NAME_FA}",
+                fa("چاپ آزمایشی فقط در نسخه‌ی ویندوز در دسترس است."),
+                parent=self.root,
+            )
+            return
+        printer = (
+            self.app.ipp.target_printer
+            or self.app.config.last_printer
+            or (self._printer_names[0] if self._printer_names else "")
+        )
+        if not printer:
+            messagebox.showwarning(
+                f"{APP_NAME_FA}", fa("پرینتری انتخاب نشده است."), parent=self.root
+            )
+            return
+
+        def go():
+            return self.app.backend.print_test_page(printer)
+
+        def done(result):
+            def apply():
+                if isinstance(result, Exception):
+                    messagebox.showerror(
+                        f"{APP_NAME_FA}", str(result), parent=self.root
+                    )
+                    return
+                messagebox.showinfo(
+                    f"{APP_NAME_FA}",
+                    fa(
+                        "چاپ آزمایشی ارسال شد.\n\n"
+                        "روی کاغذ باید ببینید:\n"
+                        "۱) کادر مشکی کلفت و متن انگلیسی «TEST PAGE»\n"
+                        "۲) مربع قرمز با متن فارسی سفید\n\n"
+                        "اگر فقط یکی چاپ شد یا هر دو سفید بود، "
+                        "محتوای فایل زیر را بفرستید:"
+                    )
+                    + "\n"
+                    + str(result),
+                    parent=self.root,
+                )
+
+            self.root.after(0, apply)
+
+        self._run_async(go, on_done=done)
 
     def _on_printer_select(self, _event=None) -> None:
         sel = self.tree.selection()

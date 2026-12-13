@@ -115,3 +115,52 @@ def test_gdi_full_print_job_to_file(tmp_path):
         assert reds >= 3, f"ناحیه قرمز چاپ‌شده پیدا نشد (reds={reds}, size={pil.size})"
     finally:
         doc.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="GDI فقط روی ویندوز اجرا می‌شود")
+def test_gdi_test_page_vector_and_raster(tmp_path):
+    """صفحه آزمایشی: هم عناصر برداری (کادر/متن) و هم تصویر رستر باید چاپ شوند."""
+    from pathlib import Path
+
+    import pypdfium2 as pdfium
+    import win32print
+
+    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+    try:
+        printers_raw = win32print.EnumPrinters(flags, None, 2)
+    except Exception:
+        printers_raw = win32print.EnumPrinters(flags)
+    names = [WindowsBackend._item_name(i) for i in printers_raw]
+    name = next((n for n in names if n and "pdf" in n.lower()), None) or next(
+        (n for n in names if n), None
+    )
+    assert name, "روی runner هیچ پرینتری پیدا نشد"
+
+    out = tmp_path / "testpage.pdf"
+    backend = WindowsBackend()
+    log_path = backend.print_test_page(name, output_file=str(out))
+
+    assert out.exists() and out.stat().st_size > 100, "PDF صفحه آزمایشی ساخته نشد"
+    log = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    assert "TESTPAGE" in log
+    assert "vector_rectangle=ok" in log, f"کادر برداری ثبت نشد: {log[-400:]}"
+    assert "raster_image=ok" in log, f"تصویر رستر ثبت نشد: {log[-400:]}"
+
+    doc = pdfium.PdfDocument(str(out))
+    try:
+        assert len(doc) >= 1
+        pil = doc[0].render(scale=1).to_pil().convert("RGB")
+    finally:
+        doc.close()
+
+    w, h = pil.size
+    red = dark = 0
+    for yy in range(0, h, 4):
+        for xx in range(0, w, 4):
+            c = pil.getpixel((xx, yy))
+            if c[0] > 170 and c[1] < 100 and c[2] < 100:
+                red += 1
+            elif sum(c) < 330:
+                dark += 1
+    assert red >= 5, f"تصویر رستر (قرمز) در خروجی نیست: red={red}"
+    assert dark >= 5, f"عناصر برداری (مشکی) در خروجی نیست: dark={dark}"

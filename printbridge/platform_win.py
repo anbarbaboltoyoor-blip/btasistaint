@@ -253,6 +253,10 @@ class WindowsBackend(PrinterBackend):
         import win32con
         import win32ui
 
+        self._log_line(
+            f"START printer={printer_name} job={job_name!r} copies={copies} "
+            f"media={media!r} fmt={getattr(self, '_last_fmt', '')!r}"
+        )
         hDC = win32ui.CreateDC()
         created = False
         try:
@@ -273,14 +277,29 @@ class WindowsBackend(PrinterBackend):
                 hDC.StartDoc((job_name, None))
             doc_started = True
 
+            # اطمینان از واحد پیکسلی (بعضی درایورها حالت دیگری می‌گذارند)
+            try:
+                before_mm = hDC.GetMapMode()
+                hDC.SetMapMode(win32con.MM_TEXT)
+                hDC.SetWindowOrg((0, 0))
+                hDC.SetViewportOrg((0, 0))
+                self._log_line(f"MAPMODE {before_mm}->{hDC.GetMapMode()}")
+            except Exception as exc:  # noqa: BLE001
+                self._log_line(f"MAPMODE error={exc}")
+
             # ناحیه‌ی چاپ‌پذیر (پیکسل)
             try:
                 horz = hDC.GetDeviceCaps(win32con.HORZRES)
                 vert = hDC.GetDeviceCaps(win32con.VERTRES)
+                logdpi = hDC.GetDeviceCaps(win32con.LOGPIXELSX)
+                bits = hDC.GetDeviceCaps(win32con.BITSPIXEL)
             except Exception:
-                horz = vert = 0
+                horz = vert = logdpi = bits = 0
             if horz <= 0 or vert <= 0:
                 horz, vert = 2480, 3508  # تقریب A4 در ۳۰۰dpi
+            self._log_line(
+                f"CAPS horz={horz} vert={vert} logdpi={logdpi} bits={bits}"
+            )
 
             margin = max(4, int(min(horz, vert) * 0.01))
             area_w = horz - 2 * margin
@@ -301,12 +320,14 @@ class WindowsBackend(PrinterBackend):
                         progress(printed, printed)
             if printed == 0:
                 raise PrintError("سند صفحه‌ای برای چاپ ندارد")
+            self._log_line(f"DONE pages={printed}")
         except JobCanceled:
             aborted = True
             try:
                 hDC.AbortDoc()
             except Exception:
                 pass
+            self._log_line("CANCELED")
             raise
         except PrintError:
             aborted = True
@@ -314,6 +335,7 @@ class WindowsBackend(PrinterBackend):
                 hDC.AbortDoc()
             except Exception:
                 pass
+            self._log_line("ERROR (PrintError)")
             raise
         except Exception as exc:
             aborted = True
@@ -321,6 +343,7 @@ class WindowsBackend(PrinterBackend):
                 hDC.AbortDoc()
             except Exception:
                 pass
+            self._log_line(f"ERROR {exc!r}")
             raise PrintError(f"خطا هنگام چاپ: {exc}") from exc
         finally:
             if doc_started and not aborted:
@@ -332,6 +355,143 @@ class WindowsBackend(PrinterBackend):
                 hDC.DeleteDC()
             except Exception:
                 pass
+
+    @staticmethod
+    def _log_line(text: str) -> None:
+        """لاگ تشخیصی چاپ — %TEMP%\\printbridge-print.log (برای پشتیبانی)."""
+        import datetime
+        import tempfile
+        from pathlib import Path
+
+        try:
+            path = Path(tempfile.gettempdir()) / "printbridge-print.log"
+            try:
+                if path.exists() and path.stat().st_size > 2_000_000:
+                    path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {text}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def print_test_page(
+        self, printer_name: str, output_file: Optional[str] = None
+    ) -> str:
+        """چاپ صفحه‌ی آزمایشی: کادر+متن برداری GDI و تصویر رستر + لاگ تشخیصی.
+
+        خروجی: مسیر فایل لاگ برای ارسال به پشتیبانی.
+        """
+        import win32con
+        import win32ui
+        from PIL import Image, ImageDraw
+
+        from .render import find_font
+
+        parts = [f"TESTPAGE printer={printer_name} output={output_file or 'spool'}"]
+        hDC = win32ui.CreateDC()
+        try:
+            self._create_printer_dc(hDC, printer_name)
+            caps = {}
+            try:
+                caps = {
+                    "horz": hDC.GetDeviceCaps(win32con.HORZRES),
+                    "vert": hDC.GetDeviceCaps(win32con.VERTRES),
+                    "logdpi": hDC.GetDeviceCaps(win32con.LOGPIXELSX),
+                    "bits": hDC.GetDeviceCaps(win32con.BITSPIXEL),
+                }
+            except Exception as exc:  # noqa: BLE001
+                caps = {"caps_error": str(exc)}
+            parts.append(f"caps={caps}")
+            try:
+                before_mm = hDC.GetMapMode()
+                hDC.SetMapMode(win32con.MM_TEXT)
+                hDC.SetWindowOrg((0, 0))
+                hDC.SetViewportOrg((0, 0))
+                parts.append(f"mapmode {before_mm}->{hDC.GetMapMode()}")
+            except Exception as exc:  # noqa: BLE001
+                parts.append(f"mapmode_error={exc}")
+
+            if output_file:
+                hDC.StartDoc("PrintBridge test page", output_file)
+            else:
+                hDC.StartDoc("PrintBridge test page")
+            try:
+                horz = int(caps.get("horz") or 0)
+                vert = int(caps.get("vert") or 0)
+                if horz <= 0 or vert <= 0:
+                    horz, vert = 2480, 3508
+                hDC.StartPage()
+                try:
+                    # ۱) کادر برداری با قلم کلفت (اگر چاپ شد، GDI برداری کار می‌کند)
+                    mx = max(20, horz // 30)
+                    my = max(20, vert // 30)
+                    pen_w = max(24, horz // 80)
+                    try:
+                        pen = win32ui.CreatePen(win32con.PS_SOLID, pen_w, 0x000000)
+                        brush = win32ui.CreateSolidBrush(0xFFFFFF)
+                        old_pen = hDC.SelectObject(pen)
+                        old_brush = hDC.SelectObject(brush)
+                        try:
+                            hDC.Rectangle((mx, my, horz - mx, vert - my))
+                        finally:
+                            if old_pen is not None:
+                                hDC.SelectObject(old_pen)
+                            if old_brush is not None:
+                                hDC.SelectObject(old_brush)
+                        parts.append("vector_rectangle=ok")
+                    except Exception as exc:  # noqa: BLE001
+                        parts.append(f"vector_rectangle=ERR {exc}")
+
+                    # ۲) متن برداری واقعی GDI (ASCII — بدون نیاز به شکل‌دهی)
+                    try:
+                        hDC.SetTextColor(0x000000)
+                        hDC.TextOut(
+                            mx + pen_w + 12,
+                            my + pen_w + 12,
+                            "PrintBridge TEST PAGE - vector text OK",
+                        )
+                        parts.append("vector_text=ok")
+                    except Exception as exc:  # noqa: BLE001
+                        parts.append(f"vector_text=ERR {exc}")
+
+                    # ۳) تصویر رستر — دقیقاً همان مسیر چاپ عادی
+                    try:
+                        label = Image.new("RGB", (900, 520), (215, 25, 25))
+                        d = ImageDraw.Draw(label)
+                        try:
+                            font = find_font(56)
+                            txt = "چاپ آزمایشی پرینت‌بریج"
+                            tw = d.textlength(txt, font=font)
+                            d.text(((900 - tw) / 2, 210), txt, font=font, fill="white")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        aw = int(horz * 0.7)
+                        ah = int(vert * 0.7)
+                        self._draw_image(hDC, label, aw, ah, (horz - aw) // 2)
+                        parts.append("raster_image=ok")
+                    except Exception as exc:  # noqa: BLE001
+                        parts.append(f"raster_image=ERR {exc}")
+
+                    # ۴) خواندن برگشتی پیکسل (بعضی درایورها پشتیبانی نمی‌کنند)
+                    try:
+                        c = hDC.GetPixel(horz // 2, vert // 2)
+                        parts.append(f"readback_center=0x{c & 0xFFFFFFFF:08X}")
+                    except Exception as exc:  # noqa: BLE001
+                        parts.append(f"readback_center=ERR {exc}")
+                finally:
+                    hDC.EndPage()
+            finally:
+                hDC.EndDoc()
+        finally:
+            hDC.DeleteDC()
+
+        self._log_line(" | ".join(parts))
+        import tempfile
+        from pathlib import Path
+
+        return str(Path(tempfile.gettempdir()) / "printbridge-print.log")
 
     @staticmethod
     def _create_printer_dc(hDC, printer_name: str) -> bool:
@@ -384,6 +544,7 @@ class WindowsBackend(PrinterBackend):
         bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
         src_dc = hDC.CreateCompatibleDC()  # بدون آرگومان → سازگار با صفحه
         drawn = False
+        method = "?"
         try:
             old = src_dc.SelectObject(bmp)
             try:
@@ -394,6 +555,7 @@ class WindowsBackend(PrinterBackend):
                     win32con.SRCCOPY,
                 )
                 drawn = True
+                method = "stretchblt"
             finally:
                 if old is not None:
                     src_dc.SelectObject(old)
@@ -407,7 +569,9 @@ class WindowsBackend(PrinterBackend):
                     win32con.SRCCOPY,
                 )
                 drawn = True
+                method = "paint-fallback"
             except Exception:
+                WindowsBackend._log_line(f"DRAW fail stretchblt={exc!r}")
                 raise PrintError(
                     f"کشیدن تصویر روی پرینتر ناموفق بود: {exc}"
                 ) from exc
@@ -423,3 +587,36 @@ class WindowsBackend(PrinterBackend):
                 pass
         if not drawn:
             raise PrintError("کشیدن تصویر روی پرینتر ناموفق بود")
+
+        # بیمه: ترسیم دوم با Paint — اگر مسیر اول روی درایوری بی‌اثر بود
+        try:
+            bmp2 = win32ui.CreateBitmap()
+            bmp2.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+            try:
+                bmp2.Paint(
+                    hDC,
+                    (x, y, x + dst_w, y + dst_h),
+                    (0, 0, src_w, src_h),
+                    win32con.SRCCOPY,
+                )
+                method += "+paint"
+            finally:
+                try:
+                    win32gui.DeleteObject(bmp2.GetHandle())
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+        # خواندن برگشتی برای لاگ تشخیصی (بعضی درایورها پشتیبانی نمی‌کنند)
+        try:
+            c = hDC.GetPixel(x + max(1, dst_w // 2), y + max(1, dst_h // 2))
+            WindowsBackend._log_line(
+                f"DRAW method={method} rect=({x},{y},{dst_w}x{dst_h}) "
+                f"readback=0x{c & 0xFFFFFFFF:08X}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            WindowsBackend._log_line(
+                f"DRAW method={method} rect=({x},{y},{dst_w}x{dst_h}) "
+                f"readback=ERR {exc}"
+            )
