@@ -38,102 +38,70 @@ def test_name_missing_values():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="GDI فقط روی ویندوز اجرا می‌شود")
-def test_gdi_create_printer_dc_and_draw():
-    """مسیر چاپ GDI با pywin32 واقعی — روی runner ویندوز CI اجرا می‌شود.
+def test_gdi_full_print_job_to_file(tmp_path):
+    """چاپ GDI کامل با pywin32 واقعی — روی runner ویندوز CI اجرا می‌شود.
 
-    قبلاً با 'PyCDC' object has no attribute 'CreateDC' شکست می‌خورد؛
-    حالا باید CreatePrinterDC + LoadPPMFile/Paint بدون خطا کار کنند.
+    قبلاً با 'PyCDC' object has no attribute 'CreateDC' شکست می‌خورد.
+    یک شغل واقعی به پرینتر PDF می‌زنیم (خروجی فایل → بدون دیالوگ) و رنگ
+    وسط صفحه را از PDF خروجی می‌خوانیم تا ترسیم روی DC پرینتر راستی‌آزمایی شود.
     """
+    import threading
+
+    import pypdfium2 as pdfium
     import win32con
-    import win32gui
     import win32print
     import win32ui
     from PIL import Image
 
-    # runner معمولاً پرینتر پیش‌فرض ندارد؛ از لیست، اولین پرینتر را برمی‌داریم
+    # runner پرینتر پیش‌فرض ندارد؛ پرینتر PDF را از لیست انتخاب می‌کنیم
     flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
     try:
-        raw = win32print.EnumPrinters(flags, None, 2)
+        printers_raw = win32print.EnumPrinters(flags, None, 2)
     except Exception:
-        raw = win32print.EnumPrinters(flags)
-    name = next((n for n in (WindowsBackend._item_name(i) for i in raw) if n), None)
+        printers_raw = win32print.EnumPrinters(flags)
+    names = [WindowsBackend._item_name(i) for i in printers_raw]
+    name = next((n for n in names if n and "pdf" in n.lower()), None) or next(
+        (n for n in names if n), None
+    )
     assert name, "روی runner هیچ پرینتری پیدا نشد"
 
-    hDC = win32ui.CreateDC()
-    assert WindowsBackend._create_printer_dc(hDC, name)
-    try:
-        assert hDC.GetDeviceCaps(win32con.HORZRES) > 0
+    out = tmp_path / "gdi-test.pdf"
+    errors = []
 
-        mem = hDC.CreateCompatibleDC()
+    def job():
+        hDC = win32ui.CreateDC()
         try:
-            import io
-
-            img = Image.new("RGB", (16, 16), (255, 0, 0))
-            raw = img.tobytes("raw", "RGB")
-
-            # پروب ۱: LoadPPMFile — بایت خام (asString=1؛ حالت پیش‌فرض ساین‌دار است)
-            probe = win32ui.CreateBitmap()
-            probe.LoadPPMFile(io.BytesIO(raw), (16, 16))
-            bits = probe.GetBitmapBits(1)
-            assert any(b == 255 for b in bits), "probe1: LoadPPMFile red not found"
-            win32gui.DeleteObject(probe.GetHandle())
-
-            def paint_and_count_red(draw):
-                """ترسیم روی bitmap هدف تازه؛ تعداد بایت‌های255 خروجی."""
-                # CreateCompatibleBitmap در موفقیت None برمی‌گرداند و خطا را استثنا می‌کند
-                target = win32ui.CreateBitmap()
-                target.CreateCompatibleBitmap(mem, 16, 16)
-                old = mem.SelectObject(target)
-                assert old is not None, "SelectObject(target) failed"
-                try:
-                    draw()
-                    tb = target.GetBitmapBits(1)
-                    return sum(1 for b in tb if b == 255)
-                finally:
-                    mem.SelectObject(old)
-                    win32gui.DeleteObject(target.GetHandle())
-
-            # پروب ۲: Paint مستقیم
-            src = win32ui.CreateBitmap()
-            src.LoadPPMFile(io.BytesIO(raw), (16, 16))
+            WindowsBackend._create_printer_dc(hDC, name)
+            assert hDC.GetDeviceCaps(win32con.HORZRES) > 0
+            # StartDoc با فایل خروجی → پورت PORTPROMPT دیالوگ ذخیره باز نمی‌کند
+            hDC.StartDoc("PrintBridge GDI test", str(out))
             try:
-                n_direct = paint_and_count_red(
-                    lambda: src.Paint(
-                        mem, (0, 0, 16, 16), (0, 0, 16, 16), win32con.SRCCOPY
-                    )
-                )
+                hDC.StartPage()
+                img = Image.new("RGB", (240, 240), (255, 0, 0))
+                WindowsBackend._draw_image(hDC, img, 240, 240, 0)
+                hDC.EndPage()
             finally:
-                win32gui.DeleteObject(src.GetHandle())
-
-            # پروب ۳: ترسیم دستی با StretchBlt خام pywin32
-            def manual_stretchblt():
-                src_dc = mem.CreateCompatibleDC()
-                src_b = win32ui.CreateBitmap()
-                src_b.LoadPPMFile(io.BytesIO(raw), (16, 16))
-                sold = src_dc.SelectObject(src_b)
-                try:
-                    assert sold is not None, "SelectObject(src) failed"
-                    mem.StretchBlt(
-                        (0, 0), (16, 16), src_dc, (0, 0), (16, 16), win32con.SRCCOPY
-                    )
-                finally:
-                    if sold is not None:
-                        src_dc.SelectObject(sold)
-                    win32gui.DeleteObject(src_b.GetHandle())
-                    src_dc.DeleteDC()
-
-            n_manual = paint_and_count_red(manual_stretchblt)
-
-            # پروب ۴: مسیر کامل _draw_image
-            n_draw = paint_and_count_red(
-                lambda: WindowsBackend._draw_image(mem, img, 16, 16, 0)
-            )
-
-            assert n_direct > 0 and n_manual > 0 and n_draw > 0, (
-                f"red bytes: direct_Paint={n_direct} "
-                f"manual_StretchBlt={n_manual} _draw_image={n_draw}"
-            )
+                hDC.EndDoc()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
         finally:
-            mem.DeleteDC()
+            hDC.DeleteDC()
+
+    t = threading.Thread(target=job, daemon=True)
+    t.start()
+    t.join(timeout=20)
+    assert not t.is_alive(), "چاپ GDI بیش از ۲۰ ثانیه گیر کرد (احتمال دیالوگ پنهان)"
+    assert not errors, f"خطای GDI: {errors[0]!r}"
+
+    assert out.exists() and out.stat().st_size > 100, "فایل خروجی چاپ ساخته نشد"
+
+    doc = pdfium.PdfDocument(str(out))
+    try:
+        assert len(doc) >= 1, "PDF خروجی صفحه ندارد"
+        pil = doc[0].render(scale=1).to_pil().convert("RGB")
+        px = pil.getpixel((pil.width // 2, pil.height // 2))
+        assert px[0] > 180 and px[1] < 90 and px[2] < 90, (
+            f"وسط صفحه باید قرمز باشد، دیده شد: {px}"
+        )
     finally:
-        hDC.DeleteDC()
+        doc.close()
