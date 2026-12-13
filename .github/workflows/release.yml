@@ -31,7 +31,19 @@ jobs:
           python -m pip install -r requirements-dev.txt pyinstaller
 
       - name: Run tests
-        run: python -m pytest tests -q
+        shell: pwsh
+        run: |
+          python -m pytest tests -q --tb=short 2>&1 | Tee-Object -FilePath pytest-output.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # خروجی تست را در Job Summary می‌گذاریم تا از طریق API قابل خواندن باشد
+      - name: Publish test log
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path pytest-output.txt) {
+            Get-Content pytest-output.txt | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Build exe
         run: python -m PyInstaller --noconfirm packaging/printbridge.spec
