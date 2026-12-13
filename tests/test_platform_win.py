@@ -129,9 +129,10 @@ def test_gdi_create_printer_dc_and_draw():
                 lambda: WindowsBackend._draw_image(mem, img, 16, 16, 0)
             )
 
-            assert n_direct > 0, "direct Paint: no red bytes"
-            assert n_manual > 0, "manual StretchBlt: no red bytes"
-            assert n_draw > 0, "_draw_image: no red bytes"
+            assert n_direct > 0 and n_manual > 0 and n_draw > 0, (
+                f"red bytes: direct_Paint={n_direct} "
+                f"manual_StretchBlt={n_manual} _draw_image={n_draw}"
+            )
         finally:
             mem.DeleteDC()
     finally:
