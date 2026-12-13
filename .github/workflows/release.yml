@@ -51,6 +51,10 @@ jobs:
           if (Test-Path pytest-output.txt) {
             Get-Content pytest-output.txt | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           }
+          if (Test-Path smoke-result.txt) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Smoke test"
+            Get-Content smoke-result.txt | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Build exe
         run: python -m PyInstaller --noconfirm packaging/printbridge.spec
@@ -72,9 +76,44 @@ jobs:
               if ($r.StatusCode -eq 200) { $ok = $true; $body = $r.Content; break }
             } catch { }
           }
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-          if (-not $ok) { Write-Host "SMOKE TEST FAILED"; exit 1 }
+          if (-not $ok) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Set-Content smoke-result.txt "STATUS CHECK FAILED"
+            Write-Host "SMOKE TEST FAILED"; exit 1
+          }
           Write-Host "SMOKE TEST OK -> $body"
+
+          # تست چاپ واقعی: یک کار متنی می‌فرستیم و تا پایان پیگیری می‌کنیم
+          $result = "STATUS OK"
+          $state = "none"
+          try {
+            $pr = (Invoke-WebRequest -Uri "http://127.0.0.1:18630/api/printers" -UseBasicParsing).Content | ConvertFrom-Json
+            $name = ($pr.printers | Where-Object { $_.name -like "*PDF*" } | Select-Object -First 1).name
+            if (-not $name) { $name = $pr.printers[0].name }
+            $payload = @{ printer = $name; text = "PrintBridge CI test"; quality = "draft" } | ConvertTo-Json
+            $sub = Invoke-WebRequest -Uri "http://127.0.0.1:18630/api/print-text" -Method Post `
+              -Body $payload -ContentType "application/json" -UseBasicParsing
+            $jobId = ($sub.Content | ConvertFrom-Json).job_id
+            foreach ($i in 1..60) {
+              Start-Sleep -Seconds 1
+              $jobs = (Invoke-WebRequest -Uri "http://127.0.0.1:18630/api/jobs" -UseBasicParsing).Content | ConvertFrom-Json
+              $job = $jobs.jobs | Where-Object { $_.id -eq $jobId }
+              if ($job -and $job.status -in @("done","error","canceled")) { $state = $job.status; break }
+            }
+            $result = "printer=$name job=$jobId state=$state"
+          } catch {
+            $state = "exception"
+            $result = "EXCEPTION: $_"
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          Set-Content smoke-result.txt $result
+          if ($state -ne "done") {
+            $msg = $result -replace '%','%25' -replace "`r`n",'%0A' -replace "`n",'%0A'
+            Write-Host "::error title=print job failed::$msg"
+            Write-Host "PRINT JOB FAILED: $result"
+            exit 1
+          }
+          Write-Host "PRINT JOB OK: $result"
 
       - name: Prepare release asset
         shell: pwsh

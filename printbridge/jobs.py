@@ -82,6 +82,10 @@ class Job:
 
 
 class JobManager:
+    # مهلت بدون پیشرفت: اگر درایور پرینتر گیر کند (مثلاً دیالوگ پنهان)،
+    # کار با خطا تمام می‌شود تا صف و گوشی معطل نمانند
+    NO_PROGRESS_TIMEOUT = 120.0
+
     def __init__(self, backend: PrinterBackend, max_upload_bytes: int = 100 * 1024 * 1024):
         self.backend = backend
         self.max_upload_bytes = max_upload_bytes
@@ -203,9 +207,12 @@ class JobManager:
         return job
 
     def _check_printer(self, printer: str) -> None:
-        names = {p.name for p in self.backend.list_printers()}
-        if printer not in names:
-            raise PrintError(f"پرینتر «{printer}» پیدا نشد")
+        printers = self.backend.list_printers()
+        if any(p.name == printer and p.ok for p in printers):
+            return
+        if any(p.name == printer for p in printers):
+            raise PrintError(f"پرینتر «{printer}» آفلاین است")
+        raise PrintError(f"پرینتر «{printer}» پیدا نشد")
 
     def _register(self, job: Job) -> None:
         self._jobs[job.id] = job
@@ -281,43 +288,69 @@ class JobManager:
             job.started_at = time.time()
             self._cancel_events[job.id] = cancel_event
 
+        last_progress = [time.time()]
+        outcome: dict = {}
+
         def on_progress(done: int, total: int) -> None:
+            last_progress[0] = time.time()
             with self._lock:
                 job.pages_done = done
                 job.pages_total = total
 
-        try:
-            data = job.data or b""
-            job.data = None  # آزاد کردن حافظه
-            fmt, pages = render_document(data, job.doc_format, job.quality)
-            with self._lock:
-                job.doc_format = fmt
-            self.backend.print_pages(
-                job.printer,
-                pages,
-                job.job_name or job.filename,
-                cancel_event,
-                progress=on_progress,
-                media=job.media or None,
-                copies=job.copies,
-            )
-            with self._lock:
-                job.status = STATE_DONE
-                job.finished_at = time.time()
-        except JobCanceled:
-            with self._lock:
-                job.status = STATE_CANCELED
-                job.finished_at = time.time()
-        except PrintError as exc:
-            with self._lock:
+        def work() -> None:
+            try:
+                data = job.data or b""
+                job.data = None  # آزاد کردن حافظه
+                fmt, pages = render_document(data, job.doc_format, job.quality)
+                with self._lock:
+                    job.doc_format = fmt
+                self.backend.print_pages(
+                    job.printer,
+                    pages,
+                    job.job_name or job.filename,
+                    cancel_event,
+                    progress=on_progress,
+                    media=job.media or None,
+                    copies=job.copies,
+                )
+                outcome["status"] = STATE_DONE
+            except JobCanceled:
+                outcome["status"] = STATE_CANCELED
+            except PrintError as exc:
+                outcome["status"] = STATE_ERROR
+                outcome["error"] = str(exc)
+            except Exception as exc:  # noqa: BLE001 — هر خطای غیرمنتظره
+                outcome["status"] = STATE_ERROR
+                outcome["error"] = f"خطای غیرمنتظره: {exc}"
+
+        # اجرا در نخ جدا: اگر درایور پرینتر گیر کند (دیالوگ پنهان و ...)، این نخ
+        # پس از مهلت بدون پیشرفت کار را با خطا تمام می‌کند و صف به کار می‌افتد
+        printer_thread = threading.Thread(
+            target=work, name=f"print-job-{job.id}", daemon=True
+        )
+        printer_thread.start()
+
+        timed_out = False
+        while printer_thread.is_alive():
+            printer_thread.join(timeout=0.5)
+            if self._stopping:
+                break
+            if time.time() - last_progress[0] > self.NO_PROGRESS_TIMEOUT:
+                timed_out = True
+                cancel_event.set()
+                break
+
+        with self._lock:
+            if timed_out:
                 job.status = STATE_ERROR
-                job.error = str(exc)
+                job.error = (
+                    "چاپ بیش از ۲ دقیقه بدون پیشرفت ماند؛ "
+                    "احتمالاً دیالوگ پنهان درایور پرینتر باز شده است"
+                )
                 job.finished_at = time.time()
-        except Exception as exc:  # noqa: BLE001 — هر خطای غیرمنتظره
-            with self._lock:
-                job.status = STATE_ERROR
-                job.error = f"خطای غیرمنتظره: {exc}"
+            elif not printer_thread.is_alive() and not self._stopping:
+                job.status = outcome.get("status", STATE_ERROR)
+                if outcome.get("error"):
+                    job.error = outcome["error"]
                 job.finished_at = time.time()
-        finally:
-            with self._lock:
-                self._cancel_events.pop(job.id, None)
+            self._cancel_events.pop(job.id, None)

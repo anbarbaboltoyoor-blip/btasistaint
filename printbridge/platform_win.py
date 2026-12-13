@@ -117,6 +117,113 @@ class WindowsBackend(PrinterBackend):
             return "busy", "مشغول"
         return "ready", ""
 
+    # ---------- پرینترهای مجازی (خروجی فایل) ----------
+
+    _MEDIA_SHORT_IN = (
+        ("iso_a4", 8.27),
+        ("iso_a5", 5.83),
+        ("iso_a6", 4.13),
+        ("na_letter", 8.5),
+        ("na_legal", 8.5),
+        ("na_index-4x6", 4.0),
+    )
+
+    @staticmethod
+    def media_short_inches(media: Optional[str]) -> float:
+        """کوتاه‌ترین ضلع کاغذ بر حسب اینچ بر اساس media IPP (پیش‌فرض A4)."""
+        m = (media or "").strip().lower()
+        for key, value in WindowsBackend._MEDIA_SHORT_IN:
+            if m.startswith(key):
+                return value
+        return 8.27
+
+    @staticmethod
+    def _virtual_output_kind(printer_name: str) -> str:
+        """خروجی: 'pdf' | 'unsupported' | '' — پرینترهایی که دیالوگ ذخیره باز می‌کنند."""
+        import win32print
+
+        handle = None
+        try:
+            handle = win32print.OpenPrinter(printer_name)
+            info = win32print.GetPrinter(handle, 2)
+        except Exception:
+            return ""
+        finally:
+            if handle is not None:
+                try:
+                    win32print.ClosePrinter(handle)
+                except Exception:
+                    pass
+        if not isinstance(info, dict):
+            return ""
+        port = str(info.get("pPortName") or "").upper()
+        prompt = "PORTPROMPT" in port or port.rstrip(":") == "FILE"
+        if not prompt:
+            return ""
+        haystack = f"{info.get('pDriverName') or ''} {printer_name}".lower()
+        return "pdf" if "pdf" in haystack else "unsupported"
+
+    @staticmethod
+    def _save_as_pdf(
+        printer_name: str,
+        pages: Iterable[Image.Image],
+        job_name: str,
+        cancel_event: Optional[threading.Event],
+        progress: Optional[ProgressCallback],
+        media: Optional[str],
+        copies: int,
+        out_dir=None,
+    ) -> None:
+        """ذخیره‌ی مستقیم صفحات در فایل PDF (بدون دیالوگ و بدون GDI)."""
+        import re
+        import subprocess
+        import tempfile
+        import time as _time
+        from pathlib import Path
+
+        imgs: list[Image.Image] = []
+        for page in pages:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCanceled()
+            imgs.append(page.convert("RGB"))
+        if not imgs:
+            raise PrintError("سند صفحه‌ای برای چاپ ندارد")
+        if copies > 1:
+            imgs = imgs * max(1, copies)
+
+        target = Path(out_dir) if out_dir else Path.home() / "printbridge-output"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            target = Path(tempfile.gettempdir()) / "printbridge-output"
+            target.mkdir(parents=True, exist_ok=True)
+
+        # برچسب dpi از ابعاد پیکسل و اندازه‌ی کاغذ تا اندازه‌ی واقعی درست بماند
+        w, h = imgs[0].size
+        dpi = min(w, h) / WindowsBackend.media_short_inches(media)
+        dpi = max(36.0, min(1200.0, dpi))
+
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", job_name or printer_name or "document")
+        safe = safe.strip()[:80] or "document"
+        path = target / f"{safe}-{_time.time_ns()}.pdf"
+        try:
+            imgs[0].save(
+                path,
+                "PDF",
+                save_all=True,
+                append_images=imgs[1:],
+                resolution=dpi,
+            )
+        except Exception as exc:
+            raise PrintError(f"ذخیره فایل PDF ناموفق بود: {exc}") from exc
+        if progress:
+            progress(len(imgs), len(imgs))
+        # نمایش فایل در اکسپلورر تا کاربر خروجی را ببیند
+        try:
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        except Exception:
+            pass
+
     # ---------- چاپ ----------
 
     def print_pages(
@@ -129,6 +236,20 @@ class WindowsBackend(PrinterBackend):
         media: Optional[str] = None,
         copies: int = 1,
     ) -> None:
+        # پرینترهای مجازی با پورت PORTPROMPT/FILE (مثل Microsoft Print to PDF):
+        # به‌جای دیالوگ ذخیره، خروجی را خودمان در فایل PDF می‌نویسیم
+        kind = self._virtual_output_kind(printer_name)
+        if kind == "pdf":
+            self._save_as_pdf(
+                printer_name, pages, job_name, cancel_event, progress, media, copies
+            )
+            return
+        if kind == "unsupported":
+            raise PrintError(
+                f"پرینتر «{printer_name}» خروجی فایل دارد و پشتیبانی نمی‌شود؛ "
+                "یک پرینتر PDF یا پرینتر واقعی انتخاب کنید"
+            )
+
         import win32con
         import win32ui
 
