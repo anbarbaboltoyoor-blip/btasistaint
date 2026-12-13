@@ -77,8 +77,14 @@ def test_gdi_full_print_job_to_file(tmp_path):
             hDC.StartDoc("PrintBridge GDI test", str(out))
             try:
                 hDC.StartPage()
-                img = Image.new("RGB", (240, 240), (255, 0, 0))
-                WindowsBackend._draw_image(hDC, img, 240, 240, 0)
+                # مثل print_pages: ترسیم روی کل ناحیه چاپ‌پذیر
+                horz = hDC.GetDeviceCaps(win32con.HORZRES)
+                vert = hDC.GetDeviceCaps(win32con.VERTRES)
+                margin = max(4, int(min(horz, vert) * 0.01))
+                img = Image.new("RGB", (400, 300), (255, 0, 0))
+                WindowsBackend._draw_image(
+                    hDC, img, horz - 2 * margin, vert - 2 * margin, margin
+                )
                 hDC.EndPage()
             finally:
                 hDC.EndDoc()
@@ -99,9 +105,13 @@ def test_gdi_full_print_job_to_file(tmp_path):
     try:
         assert len(doc) >= 1, "PDF خروجی صفحه ندارد"
         pil = doc[0].render(scale=1).to_pil().convert("RGB")
-        px = pil.getpixel((pil.width // 2, pil.height // 2))
-        assert px[0] > 180 and px[1] < 90 and px[2] < 90, (
-            f"وسط صفحه باید قرمز باشد، دیده شد: {px}"
-        )
+        # نمونه‌گیری شبکه‌ای: دست‌کم یک ناحیه قرمز باید دیده شود
+        reds = 0
+        for fx in (0.15, 0.3, 0.5, 0.7, 0.85):
+            for fy in (0.15, 0.3, 0.5, 0.7, 0.85):
+                px = pil.getpixel((int(pil.width * fx), int(pil.height * fy)))
+                if px[0] > 180 and px[1] < 90 and px[2] < 90:
+                    reds += 1
+        assert reds >= 3, f"ناحیه قرمز چاپ‌شده پیدا نشد (reds={reds}, size={pil.size})"
     finally:
         doc.close()
