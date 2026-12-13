@@ -80,9 +80,9 @@ def test_gdi_create_printer_dc_and_draw():
 
             def paint_and_count_red(draw):
                 """ترسیم روی bitmap هدف تازه؛ تعداد بایت‌های255 خروجی."""
+                # CreateCompatibleBitmap در موفقیت None برمی‌گرداند و خطا را استثنا می‌کند
                 target = win32ui.CreateBitmap()
-                ok = target.CreateCompatibleBitmap(mem, 16, 16)
-                assert ok is not None, "CreateCompatibleBitmap failed"
+                target.CreateCompatibleBitmap(mem, 16, 16)
                 old = mem.SelectObject(target)
                 assert old is not None, "SelectObject(target) failed"
                 try:
