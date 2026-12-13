@@ -158,6 +158,36 @@ class Application:
         status.update(self.mdns.status())
         return status
 
+    def _mdns_services(self) -> list[dict]:
+        """هر پرینتر آماده = یک سرویس mDNS جداگانه در لیست چاپ اندروید.
+
+        نام سرویس، TXT note و مسیر rp همگی به پرینتر ویندوز اشاره می‌کنند؛
+        اگر هیچ پرینتری آماده نباشد، یک مدخل «چتری» برای پرینتر پیش‌فرض می‌ماند.
+        """
+        from urllib.parse import quote
+
+        try:
+            printers = [p for p in self.backend.list_printers() if p.ok]
+        except Exception:
+            printers = []
+        services = [
+            {
+                "name": p.name,
+                "rp": "printers/" + quote(p.name, safe=""),
+                "note": p.name,
+            }
+            for p in printers
+        ]
+        if not services:
+            services = [
+                {
+                    "name": INSTANCE_NAME,
+                    "rp": "ipp/print",
+                    "note": "PrintBridge shared printer",
+                }
+            ]
+        return services
+
     # ---------- شروع/توقف ----------
 
     @property
@@ -185,6 +215,7 @@ class Application:
                 hostname=hostname(), ip=ip, port=self.http.port,
                 instance=INSTANCE_NAME,
                 txt={"rp": "ipp/print"},
+                services_provider=self._mdns_services,
             )
             self.mdns.start()
         return True

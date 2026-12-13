@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Callable, Optional
+from urllib.parse import unquote
 
 from ..jobs import (
     IPP_JOB_STATE,
@@ -295,11 +296,12 @@ class IppHandler:
         b.add("queued-job-count", self.jobs.active_count(), VT.INTEGER)
         b.add("printer-is-shared", True, VT.BOOLEAN)
 
-        # شناسه
-        b.add("printer-name", INSTANCE_NAME, VT.NAME_WO_LANGUAGE)
+        # شناسه (نام پرینتر مقصد از مسیر printer-uri یا پیش‌فرض)
+        display_name = self._resolve_printer(msg) or INSTANCE_NAME
+        b.add("printer-name", display_name, VT.NAME_WO_LANGUAGE)
         b.add("printer-make-and-model", "PrintBridge Virtual Printer", VT.TEXT_WO_LANGUAGE)
         b.add("printer-location", "LAN", VT.TEXT_WO_LANGUAGE)
-        b.add("printer-info", "PrintBridge shared printer", VT.TEXT_WO_LANGUAGE)
+        b.add("printer-info", display_name, VT.TEXT_WO_LANGUAGE)
         b.add("printer-up-time", int(time.time() - self.started_at), VT.INTEGER)
 
         # نسخه‌ها و عملیات
@@ -586,20 +588,22 @@ class IppHandler:
             return None
         names = {p.name for p in printers}
 
-        # ۱) پرینتر هدفِ پیکربندی‌شده (صف اندروید)
-        if self.target_printer and self.target_printer in names:
-            return self.target_printer
+        # ۱) مسیر printer-uri (هر ورودیِ پرینتر در لیست اندروید):
+        #    ipp://host/printers/<name> — نسبت به هدف پیکربندی‌شده مقدم است
+        uri = msg.op("printer-uri")
+        if isinstance(uri, str):
+            m = re.search(r"/printers/([^/?#]+)", uri)
+            if m:
+                name = unquote(m.group(1))
+                return name if name in names else None
         # ۲) نام صریح در درخواست
         for key in ("printer-name", "output-device"):
             given = msg.op(key)
             if isinstance(given, str) and given in names:
                 return given
-        # ۳) مسیر printer-uri: ipp://host/printers/<name>
-        uri = msg.op("printer-uri")
-        if isinstance(uri, str):
-            m = re.search(r"/printers/([^/?#]+)", uri)
-            if m and m.group(1) in names:
-                return m.group(1)
+        # ۳) پرینتر هدفِ پیکربندی‌شده (صف اندروید/گزینه کاربر)
+        if self.target_printer and self.target_printer in names:
+            return self.target_printer
         # ۴) پرینتر پیش‌فرض ویندوز، سپس اولین پرینتر آماده
         default = next((p for p in printers if p.is_default), None)
         return (default or printers[0]).name

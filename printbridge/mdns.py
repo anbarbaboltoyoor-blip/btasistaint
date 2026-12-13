@@ -9,7 +9,7 @@ from __future__ import annotations
 import socket
 import struct
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 MDNS_GROUP = "224.0.0.251"
 MDNS_PORT = 5353
@@ -208,6 +208,7 @@ class MdnsResponder:
         port: int,
         instance: str = "PrintBridge",
         txt: Optional[dict[str, str]] = None,
+        services_provider: Optional[Callable[[], list[dict]]] = None,
     ):
         self.hostname = norm(hostname) or "printbridge-host"
         self.ip = ip
@@ -226,6 +227,18 @@ class MdnsResponder:
         self.service_type = "_ipp._tcp.local"
         self.instance_fqdn = f"{self.instance}.{self.service_type}"
         self.host_fqdn = f"{self.hostname}.local"
+
+        # هر پرینتر ویندوز یک سرویس mDNS جداگانه در لیست چاپ اندروید
+        self.services_provider = services_provider
+        self._initial_service = {
+            "instance": self.instance,
+            "name": self.instance,
+            "rp": self.txt.get("rp", "ipp/print"),
+            "note": self.txt.get("note", self.instance),
+        }
+        self._services: list[dict] = [dict(self._initial_service)]
+        self._instance_map: dict[str, dict] = {}
+        self._reindex()
 
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
@@ -251,13 +264,100 @@ class MdnsResponder:
             "announcements_sent": self.announcements_sent,
         }
 
+    # ---------- سرویس‌ها (هر پرینتر جداگانه) ----------
+
+    @staticmethod
+    def _truncate_label(name: str) -> str:
+        """نام سرویس باید ≤63 بایت باشد (محدودیت برچسب DNS)."""
+        raw = name.encode("utf-8")
+        if len(raw) <= 63:
+            return name
+        return raw[:63].decode("utf-8", "ignore") or "printer"
+
+    def _svc_fqdn(self, svc: dict) -> str:
+        return f"{svc['instance']}.{self.service_type}"
+
+    @staticmethod
+    def _fit_txt(key: str, value: str) -> str:
+        """هر رشته‌ی TXT حداکثر ۲۵۵ بایت (محدودیت DNS)."""
+        key_b = key.encode("utf-8")
+        raw = key_b + b"=" + value.encode("utf-8")
+        if len(raw) <= 255:
+            return value
+        budget = 255 - len(key_b) - 1
+        if budget <= 0:
+            return ""
+        return raw[len(key_b) + 1 :][:budget].decode("utf-8", "ignore")
+
+    def _service_txt(self, svc: dict) -> dict[str, str]:
+        kv = dict(self.txt)
+        kv["rp"] = self._fit_txt("rp", svc.get("rp") or "ipp/print")
+        kv["note"] = self._fit_txt(
+            "note", svc.get("note") or svc.get("name") or self.instance
+        )
+        return kv
+
+    def _reindex(self) -> None:
+        self._instance_map = {
+            norm(self._svc_fqdn(svc)): svc for svc in self._services
+        }
+
+    def _normalize_services(self, services: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        seen: set[str] = set()
+        for s in services or []:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name") or "").strip()
+            if not name:
+                continue
+            rp = str(s.get("rp") or "ipp/print")
+            if len(f"rp={rp}".encode("utf-8")) > 255:
+                continue  # خارج از محدودیت ۲۵۵ بایتی TXT — قابل استفاده نیست
+            inst = self._truncate_label(name)
+            counter = 2
+            while inst in seen:
+                inst = self._truncate_label(f"{name} ({counter})")
+                counter += 1
+            seen.add(inst)
+            out.append(
+                {
+                    "instance": inst,
+                    "name": name,
+                    "rp": rp,
+                    "note": str(s.get("note") or name),
+                }
+            )
+        return out
+
+    def set_services(self, services: list[dict], *, announce: bool = True) -> None:
+        """به‌روزرسانی فهرست سرویس‌ها؛ برای مدخل‌های حذف‌شده خداحافظی می‌فرستد."""
+        normalized = self._normalize_services(services)
+        if not normalized or normalized == self._services:
+            return
+        old = self._services
+        old_instances = {s["instance"] for s in old}
+        new_instances = {s["instance"] for s in normalized}
+        removed = [s for s in old if s["instance"] not in new_instances]
+        added = [s for s in normalized if s["instance"] not in old_instances]
+        self._services = normalized
+        self._reindex()
+        if not announce or self._sock is None:
+            return
+        for svc in removed:
+            self._send_multicast(
+                self.build_announcement("goodbye", services=[svc], include_host=False)
+            )
+        if added:
+            self._send_multicast(self.build_announcement(services=added))
+
     # ---------- نام‌های خودمان ----------
 
     def _matches(self, name: str, qtype: int) -> bool:
         n = norm(name)
         if n == self.service_type and qtype in (TYPE_PTR, TYPE_ANY):
             return True
-        if n == norm(self.instance_fqdn) and qtype in (TYPE_SRV, TYPE_TXT, TYPE_ANY):
+        if n in self._instance_map and qtype in (TYPE_SRV, TYPE_TXT, TYPE_ANY):
             return True
         if n == norm(self.host_fqdn) and qtype in (TYPE_A, TYPE_ANY):
             return True
@@ -293,30 +393,43 @@ class MdnsResponder:
 
         # پاسخ: هر سوالِ منطبق را جواب می‌دهیم
         answered_ptr = False
-        answered_srv = False
-        answered_txt = False
+        answered_srv: set[str] = set()
+        answered_txt: set[str] = set()
         answered_a = False
         for name, qtype, _qclass in matched:
             n = norm(name)
-            if n == self.service_type and not answered_ptr:
+            if (
+                n == self.service_type
+                and qtype in (TYPE_PTR, TYPE_ANY)
+                and not answered_ptr
+            ):
                 w2 = _Writer()
-                w2.ptr(self.service_type, self.instance_fqdn)
+                for svc in self._services:
+                    w2.ptr(self.service_type, self._svc_fqdn(svc))
                 answers += w2.buf
-                an += 1
+                an += len(self._services)
                 answered_ptr = True
-            elif n == norm(self.instance_fqdn) and qtype in (TYPE_SRV, TYPE_ANY) and not answered_srv:
-                w2 = _Writer()
-                w2.srv(self.instance_fqdn, self.port, self.host_fqdn)
-                answers += w2.buf
-                an += 1
-                answered_srv = True
-            elif n == norm(self.instance_fqdn) and qtype in (TYPE_TXT, TYPE_ANY) and not answered_txt:
-                w2 = _Writer()
-                w2.txt(self.instance_fqdn, self.txt)
-                answers += w2.buf
-                an += 1
-                answered_txt = True
-            elif n == norm(self.host_fqdn) and qtype in (TYPE_A, TYPE_ANY) and not answered_a:
+            if n in self._instance_map and qtype in (TYPE_SRV, TYPE_ANY):
+                svc = self._instance_map[n]
+                if svc["instance"] not in answered_srv:
+                    w2 = _Writer()
+                    w2.srv(self._svc_fqdn(svc), self.port, self.host_fqdn)
+                    answers += w2.buf
+                    an += 1
+                    answered_srv.add(svc["instance"])
+            if n in self._instance_map and qtype in (TYPE_TXT, TYPE_ANY):
+                svc = self._instance_map[n]
+                if svc["instance"] not in answered_txt:
+                    w2 = _Writer()
+                    w2.txt(self._svc_fqdn(svc), self._service_txt(svc))
+                    answers += w2.buf
+                    an += 1
+                    answered_txt.add(svc["instance"])
+            if (
+                n == self.host_fqdn
+                and qtype in (TYPE_A, TYPE_ANY)
+                and not answered_a
+            ):
                 w2 = _Writer()
                 w2.a(self.host_fqdn, self.ip)
                 answers += w2.buf
@@ -329,11 +442,17 @@ class MdnsResponder:
         # رکوردهای تکمیلی
         if answered_ptr:
             w3 = _Writer()
-            w3.srv(self.instance_fqdn, self.port, self.host_fqdn)
-            w3.txt(self.instance_fqdn, self.txt)
-            w3.a(self.host_fqdn, self.ip)
+            for svc in self._services:
+                if svc["instance"] not in answered_srv:
+                    w3.srv(self._svc_fqdn(svc), self.port, self.host_fqdn)
+                    ar += 1
+                if svc["instance"] not in answered_txt:
+                    w3.txt(self._svc_fqdn(svc), self._service_txt(svc))
+                    ar += 1
+            if not answered_a:
+                w3.a(self.host_fqdn, self.ip)
+                ar += 1
             extra += w3.buf
-            ar = 3
         elif answered_srv and not answered_a:
             w3 = _Writer()
             w3.a(self.host_fqdn, self.ip)
@@ -353,38 +472,52 @@ class MdnsResponder:
         header = _header(0, FLAG_QR | FLAG_AA, qd, an, 0, ar)
         return bytes(header) + bytes(qsection) + bytes(answers) + bytes(extra)
 
-    def build_announcement(self, ttl_mode: str = "announce") -> bytes:
-        """بسته‌ی اعلام (یا خداحافظی با TTL صفر)."""
-        ttl = 0 if ttl_mode == "goodbye" else None
+    def build_announcement(
+        self,
+        ttl_mode: str = "announce",
+        services: Optional[list[dict]] = None,
+        include_host: bool = True,
+    ) -> bytes:
+        """بسته‌ی اعلام (یا خداحافظی با TTL صفر) برای سرویس‌های داده‌شده یا همه."""
+        goodbye = ttl_mode == "goodbye"
+        chosen = self._services if services is None else services
         w = _Writer()
         an = 0
-        # PTR مشترک
-        if ttl is None:
-            w.ptr(self.service_type, self.instance_fqdn)
-        else:
-            w.rr(self.service_type, TYPE_PTR, 0, encode_name(self.instance_fqdn), flush=False)
-        an += 1
-        # SRV/TXT/A یکتا
-        if ttl is None:
-            w.srv(self.instance_fqdn, self.port, self.host_fqdn)
-            w.txt(self.instance_fqdn, self.txt)
-            w.a(self.host_fqdn, self.ip)
-        else:
-            w.rr(
-                self.instance_fqdn,
-                TYPE_SRV,
-                0,
-                struct.pack(">HHH", 0, 0, self.port) + encode_name(self.host_fqdn),
-                flush=True,
+        for svc in chosen:
+            fqdn = self._svc_fqdn(svc)
+            # PTR مشترک
+            if goodbye:
+                w.rr(self.service_type, TYPE_PTR, 0, encode_name(fqdn), flush=False)
+            else:
+                w.ptr(self.service_type, fqdn)
+            an += 1
+            # SRV
+            srv_rdata = struct.pack(">HHH", 0, 0, self.port) + encode_name(
+                self.host_fqdn
             )
+            w.rr(fqdn, TYPE_SRV, 0 if goodbye else TTL_SHARED, srv_rdata, flush=True)
+            an += 1
+            # TXT
             parts = bytearray()
-            for k, v in self.txt.items():
+            for k, v in self._service_txt(svc).items():
                 item = f"{k}={v}".encode("utf-8")
                 parts.append(len(item))
                 parts += item
-            w.rr(self.instance_fqdn, TYPE_TXT, 0, bytes(parts), flush=True)
-            w.rr(self.host_fqdn, TYPE_A, 0, socket.inet_aton(self.ip), flush=True)
-        an += 3
+            w.rr(
+                fqdn,
+                TYPE_TXT,
+                0 if goodbye else TTL_SHARED,
+                bytes(parts),
+                flush=True,
+            )
+            an += 1
+        # رکورد A میزبان (فقط در اعلام؛ در خداحافظیِ تک‌سرویسی حذف نمی‌شود)
+        if include_host:
+            if goodbye:
+                w.rr(self.host_fqdn, TYPE_A, 0, socket.inet_aton(self.ip), flush=True)
+            else:
+                w.a(self.host_fqdn, self.ip)
+            an += 1
         header = _header(0, FLAG_QR | FLAG_AA, 0, an, 0, 0)
         return header + bytes(w.buf)
 
@@ -505,6 +638,22 @@ class MdnsResponder:
         self._thread = threading.Thread(target=self._loop, name="mdns", daemon=True)
         self._thread.start()
 
+        # سرویس‌ها از فهرست فعلی پرینترها + خداحافظی با مدخل قدیمی (تک‌پرینتر)
+        if self.services_provider is not None:
+            try:
+                self.set_services(self.services_provider(), announce=False)
+                current = {s["instance"] for s in self._services}
+                if self._initial_service["instance"] not in current:
+                    self._send_multicast(
+                        self.build_announcement(
+                            "goodbye",
+                            services=[self._initial_service],
+                            include_host=False,
+                        )
+                    )
+            except Exception:
+                pass
+
         # اعلام اولیه (۲ بسته) + اعلام دوره‌ای برای گیرنده‌های جاافتاده
         self._send_multicast(self.build_announcement())
         self.announcements_sent += 1
@@ -522,6 +671,12 @@ class MdnsResponder:
     def _announce_tick(self) -> None:
         if self._stop.is_set() or self._sock is None:
             return
+        # به‌روزرسانی فهرست پرینترها (اضافه/حذف‌شده‌ها اعلام می‌شوند)
+        if self.services_provider is not None:
+            try:
+                self.set_services(self.services_provider())
+            except Exception:
+                pass
         try:
             self._send_multicast(self.build_announcement())
             self.announcements_sent += 1

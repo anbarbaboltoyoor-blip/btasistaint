@@ -234,6 +234,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype == "application/ipp"
                 or path.startswith("/ipp")
                 or path.startswith("/job")
+                or path.startswith("/printers")
             )
         )
         if is_ipp:
