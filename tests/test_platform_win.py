@@ -50,7 +50,15 @@ def test_gdi_create_printer_dc_and_draw():
     import win32ui
     from PIL import Image
 
-    name = win32print.GetDefaultPrinter()
+    # runner معمولاً پرینتر پیش‌فرض ندارد؛ از لیست، اولین پرینتر را برمی‌داریم
+    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+    try:
+        raw = win32print.EnumPrinters(flags, None, 2)
+    except Exception:
+        raw = win32print.EnumPrinters(flags)
+    name = next((n for n in (WindowsBackend._item_name(i) for i in raw) if n), None)
+    assert name, "روی runner هیچ پرینتری پیدا نشد"
+
     hDC = win32ui.CreateDC()
     assert WindowsBackend._create_printer_dc(hDC, name)
     try:
