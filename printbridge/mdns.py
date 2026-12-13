@@ -26,6 +26,13 @@ CLASS_FLUSH = 0x8000  # bit پاک‌سازی کش برای رکوردهای ی�
 TTL_SHARED = 4500
 TTL_HOST = 120
 
+# IP TTL بسته‌های mDNS (RFC 6762): گیرنده‌های سخت‌گیر (مثل اندروید) بسته‌هایی
+# با TTL غیر از 255 را بی‌صدا رد می‌کنند — باید 255 بفرستیم.
+MCAST_TTL = 255
+UNICAST_TTL = 255
+# اعلام دوره‌ای تا گیرنده‌هایی که بسته‌ی اول را از دست داده‌اند هم پیدا کنند
+ANNOUNCE_INTERVAL = 60.0
+
 FLAG_QR = 0x8000
 FLAG_AA = 0x0400
 FLAG_OPCODE = 0x7800
@@ -151,6 +158,46 @@ def _header(ident: int, flags: int, qd: int, an: int, ns: int = 0, ar: int = 0) 
     return struct.pack(">HHHHHH", ident, flags, qd, an, ns, ar)
 
 
+def _local_ipv4s() -> list[str]:
+    """آدرس‌های IPv4 کارت‌های شبکه (بدون حلقه‌ای) برای عضویت/ارسال چندکارتی."""
+    ips: list[str] = []
+
+    def add(ip: str) -> None:
+        if ip and not ip.startswith("127.") and ip not in ips:
+            ips.append(ip)
+
+    # آدرس خروجی به سمت گروه multicast (مرتبط‌ترین کارت)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((MDNS_GROUP, MDNS_PORT))
+            add(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    # آدرس مسیر پیش‌فرض
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 53))
+            add(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    # همه‌ی کارت‌ها از روی نام میزبان
+    for name in (socket.gethostname(), socket.getfqdn()):
+        try:
+            for info in socket.getaddrinfo(
+                name, None, socket.AF_INET, socket.SOCK_DGRAM
+            ):
+                add(info[4][0])
+        except OSError:
+            continue
+    return ips
+
+
 class MdnsResponder:
     """اعلام و پاسخ به کشف mDNS."""
 
@@ -185,6 +232,24 @@ class MdnsResponder:
         self._stop = threading.Event()
         self.available = False
         self.error = ""
+        self._mcast_ips: list[str] = []
+        self._announce_timer: Optional[threading.Timer] = None
+        self.queries_seen = 0
+        self.responses_sent = 0
+        self.announcements_sent = 0
+
+    def status(self) -> dict:
+        """وضعیت برای نمایش در رابط کاربری."""
+        return {
+            "available": self.available,
+            "error": self.error,
+            "port": MDNS_PORT,
+            "ip": self.ip,
+            "service": f"{self.instance}.{self.service_type}",
+            "queries_seen": self.queries_seen,
+            "responses_sent": self.responses_sent,
+            "announcements_sent": self.announcements_sent,
+        }
 
     # ---------- نام‌های خودمان ----------
 
@@ -333,7 +398,31 @@ class MdnsResponder:
         except OSError:
             pass
 
+    def _send_multicast(self, data: bytes) -> None:
+        """ارسال multicast روی همه‌ی کارت‌های شبکه (هر کارت با آدرس خودش)."""
+        sock = self._sock
+        if sock is None:
+            return
+        for ip in self._mcast_ips or [None]:
+            try:
+                if ip:
+                    sock.setsockopt(
+                        socket.IPPROTO_IP,
+                        socket.IP_MULTICAST_IF,
+                        socket.inet_aton(ip),
+                    )
+                sock.sendto(data, (MDNS_GROUP, MDNS_PORT))
+            except OSError:
+                continue
+
     def _handle_packet(self, data: bytes, addr: tuple[str, int]) -> None:
+        # شمارش پرس‌وجوهای دریافتی (برای دیاگنویز در رابط کاربری)
+        try:
+            _ident, flags, qd, _an, _ns, _ar = parse_header(data)
+            if not (flags & FLAG_QR) and qd > 0:
+                self.queries_seen += 1
+        except DnsError:
+            pass
         legacy = addr[1] != MDNS_PORT
         response = self.build_response(data)
         if response is None:
@@ -348,8 +437,9 @@ class MdnsResponder:
             except (struct.error, IndexError):
                 pass
             self._send(response, addr)
+            self.responses_sent += 1
             return
-        # پاسخ به QU → unicast، وگرنه multicast
+        # پاسخ به QU → unicast، وگرنه multicast روی همه‌ی کارت‌ها
         try:
             questions = parse_questions(data)
             qu = any((c & 0x8000) for _, _, c in questions)
@@ -358,7 +448,8 @@ class MdnsResponder:
         if qu:
             self._send(response, addr)
         else:
-            self._send(response, (MDNS_GROUP, MDNS_PORT))
+            self._send_multicast(response)
+        self.responses_sent += 1
 
     def start(self) -> bool:
         if self._thread and self._thread.is_alive():
@@ -373,9 +464,34 @@ class MdnsResponder:
                 except OSError:
                     pass
             sock.bind(("", MDNS_PORT))
-            mreq = struct.pack("4sl", socket.inet_aton(MDNS_GROUP), socket.INADDR_ANY)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            # TTL مطابق RFC 6762 — گیرنده‌های سخت‌گیر (اندروید) بسته‌ی دیگر را رد می‌کنند
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, MCAST_TTL)
+            except OSError:
+                pass
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, UNICAST_TTL)
+            except OSError:
+                pass
+            # عضویت در گروه روی همه‌ی کارت‌ها + پشتیبان INADDR_ANY
+            self._mcast_ips = _local_ipv4s()
+            for ip in self._mcast_ips:
+                try:
+                    mreq = struct.pack(
+                        "4s4s", socket.inet_aton(MDNS_GROUP), socket.inet_aton(ip)
+                    )
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                except OSError:
+                    continue
+            try:
+                mreq = struct.pack(
+                    "4s4s",
+                    socket.inet_aton(MDNS_GROUP),
+                    socket.inet_aton("0.0.0.0"),
+                )
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except OSError:
+                pass
             sock.setblocking(False)
             self._sock = sock
             self.available = True
@@ -389,11 +505,29 @@ class MdnsResponder:
         self._thread = threading.Thread(target=self._loop, name="mdns", daemon=True)
         self._thread.start()
 
-        # اعلام اولیه (۲ بسته)
-        announcement = self.build_announcement()
-        self._send(announcement, (MDNS_GROUP, MDNS_PORT))
-        threading.Timer(1.0, lambda: self._send(announcement, (MDNS_GROUP, MDNS_PORT))).start()
+        # اعلام اولیه (۲ بسته) + اعلام دوره‌ای برای گیرنده‌های جاافتاده
+        self._send_multicast(self.build_announcement())
+        self.announcements_sent += 1
+        self._schedule_announce(1.0)
         return True
+
+    def _schedule_announce(self, delay: float) -> None:
+        if self._stop.is_set():
+            return
+        timer = threading.Timer(delay, self._announce_tick)
+        timer.daemon = True
+        self._announce_timer = timer
+        timer.start()
+
+    def _announce_tick(self) -> None:
+        if self._stop.is_set() or self._sock is None:
+            return
+        try:
+            self._send_multicast(self.build_announcement())
+            self.announcements_sent += 1
+        except Exception:
+            pass
+        self._schedule_announce(ANNOUNCE_INTERVAL)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -409,16 +543,26 @@ class MdnsResponder:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._announce_timer is not None:
+            try:
+                self._announce_timer.cancel()
+            except Exception:
+                pass
+            self._announce_timer = None
         # خداحافظی (TTL صفر) تا کلاینت‌ها فوری حذف کنند
         if self._sock is not None:
             try:
-                self._send(self.build_announcement("goodbye"), (MDNS_GROUP, MDNS_PORT))
+                self._send_multicast(self.build_announcement("goodbye"))
             except Exception:
                 pass
         sock, self._sock = self._sock, None
         if sock is not None:
             try:
-                mreq = struct.pack("4sl", socket.inet_aton(MDNS_GROUP), socket.INADDR_ANY)
+                mreq = struct.pack(
+                    "4s4s",
+                    socket.inet_aton(MDNS_GROUP),
+                    socket.inet_aton("0.0.0.0"),
+                )
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
             except OSError:
                 pass

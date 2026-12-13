@@ -153,12 +153,10 @@ class Application:
         if not self.config.mdns_enabled:
             return {"enabled": False, "available": False}
         if self.mdns is None:
-            return {"enabled": True, "available": False}
-        return {
-            "enabled": True,
-            "available": self.mdns.available,
-            "error": self.mdns.error,
-        }
+            return {"enabled": True, "available": False, "error": "راه‌اندازی نشده"}
+        status = {"enabled": True}
+        status.update(self.mdns.status())
+        return status
 
     # ---------- شروع/توقف ----------
 
@@ -221,8 +219,16 @@ class Application:
         webbrowser.open(target)
 
     def info_lines(self) -> list[str]:
-        return [
+        lines = [
             f"{APP_NAME} v{__version__}",
             *[f"URL: {u}" for u in self.urls()],
             f"IPP: {self.ipp_uri()}",
         ]
+        st = self.mdns_status()
+        if not st.get("enabled"):
+            lines.append("mDNS: غیرفعال")
+        elif st.get("available"):
+            lines.append("mDNS: فعال — کشف خودکار پرینتر (پورت 5353)")
+        else:
+            lines.append(f"mDNS: در دسترس نیست — {st.get('error') or 'نامشخص'}")
+        return lines

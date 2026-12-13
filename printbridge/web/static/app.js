@@ -45,6 +45,18 @@ async function loadStatus() {
     $("ippUri").textContent = "IPP: " + st.ipp_uri;
     $("maxUpload").textContent = "۱۰۰ مگابایت";
 
+    const m = st.mdns || {};
+    if (!m.enabled) {
+      $("mdnsLine").textContent = "کشف خودکار (mDNS): غیرفعال";
+    } else if (m.available) {
+      $("mdnsLine").textContent =
+        "کشف خودکار (mDNS): ✓ فعال — پرس‌وجوهای دریافتی: " +
+        (m.queries_seen || 0);
+    } else {
+      $("mdnsLine").textContent =
+        "کشف خودکار (mDNS): ✗ در دسترس نیست — " + (m.error || "نامشخص");
+    }
+
     const ul = $("urlList");
     ul.innerHTML = "";
     (st.urls || []).forEach((u) => {
