@@ -35,7 +35,7 @@ def fa(text: str) -> str:
 
 
 class Gui:
-    def __init__(self, app):
+    def __init__(self, app, start_in_tray: bool = False):
         self.app = app
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME_FA} — اشتراک پرینتر در شبکه")
@@ -45,6 +45,8 @@ class Gui:
         self._last_urls: list[str] = []
         self._printer_names: list[str] = []
         self._tick_count = 0
+        self._start_in_tray = bool(start_in_tray)
+        self._tray_icon = None
         # صف callbackها: نتیجه‌ی کارهای پس‌زمینه در نخ اصلی اجرا می‌شود
         self._pending: list = []
         self._pending_lock = threading.Lock()
@@ -205,6 +207,18 @@ class Gui:
                 command=self._on_winboot_toggle,
             ).pack(side="right", padx=(0, 16))
 
+            tray_row = tk.Frame(settings)
+            tray_row.pack(fill="x", pady=(4, 0))
+            self.tray_var = tk.BooleanVar(
+                value=self._start_in_tray or self.app.config.tray_mode
+            )
+            tk.Checkbutton(
+                tray_row,
+                text=fa("کوچک‌شدن به نوای تسک هنگام بستن پنجره (اجرا در پس‌زمینه)"),
+                variable=self.tray_var, anchor="e",
+                command=self._on_tray_toggle,
+            ).pack(side="right")
+
         port_row = tk.Frame(settings)
         port_row.pack(fill="x", pady=(4, 0))
         tk.Label(port_row, text=fa("پورت:"), anchor="e").pack(side="right")
@@ -318,6 +332,91 @@ class Gui:
             )
         except Exception as exc:  # noqa: BLE001
             self._log(f"خطا در تنظیم اجرای خودکار: {exc}")
+
+    # ---------- نوای تسک (تری) ----------
+
+    @staticmethod
+    def _make_tray_image():
+        """آیکون ساده‌ی پرینتر برای نوای تسک."""
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((4, 4, 60, 60), radius=12, fill=(29, 78, 216, 255))
+        d.rectangle((18, 12, 46, 26), fill=(255, 255, 255, 255))  # کاغذ بالا
+        d.rectangle((10, 24, 54, 46), fill=(255, 255, 255, 255))  # بدنه
+        d.rectangle((16, 40, 48, 56), fill=(219, 234, 254, 255))  # کاغذ خروج
+        d.rectangle((46, 28, 51, 33), fill=(34, 197, 94, 255))    # چراغ سبز
+        return img
+
+    def _tray_start(self) -> None:
+        """ایجاد آیکون در نوای تسک (فقط ویندوز و در صورت دسترسی)."""
+        if sys.platform != "win32" or self._tray_icon is not None:
+            return
+        try:
+            import pystray
+
+            menu = pystray.Menu(
+                pystray.MenuItem(fa("نمایش پنجره"), self._tray_open, default=True),
+                pystray.MenuItem(fa("خروج"), self._tray_quit),
+            )
+            self._tray_icon = pystray.Icon(
+                "printbridge", self._make_tray_image(), fa("پرینت‌بریج"), menu
+            )
+            self._tray_icon.run_detached()
+        except Exception:  # noqa: BLE001
+            self._tray_icon = None
+
+    def _tray_stop(self) -> None:
+        icon = self._tray_icon
+        self._tray_icon = None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _tray_open(self) -> None:
+        # از نخ آیکون به صف callbackها → در نخ اصلی اجرا می‌شود
+        with self._pending_lock:
+            self._pending.append((self._show_window, None))
+
+    def _tray_quit(self) -> None:
+        with self._pending_lock:
+            self._pending.append((self._quit, None))
+
+    def _show_window(self, _result=None) -> None:
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _quit(self, _result=None) -> None:
+        self._tray_stop()
+        try:
+            self.app.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_tray_toggle(self) -> None:
+        enabled = bool(self.tray_var.get())
+        self.app.config.tray_mode = enabled
+        self.app.config.save()
+        if enabled:
+            self._tray_start()
+            if self._tray_icon is not None:
+                self._log("با بستن پنجره، برنامه در نوای تسک می‌ماند.")
+            else:
+                self._log("نوای تسک در دسترس نیست.")
+        else:
+            self._tray_stop()
+            self._log("کوچک‌شدن به نوای تسک غیرفعال شد.")
 
     def _on_apply_port(self) -> None:
         try:
@@ -475,6 +574,11 @@ class Gui:
 
     def run(self) -> None:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # شروع در نوای تسک فقط با گزینه‌ی --tray
+        if self._start_in_tray:
+            self._tray_start()
+            if self._tray_icon is not None:
+                self.root.withdraw()
         # شروع خودکار سرور
         if self.app.config.autostart_server:
             def go():
@@ -494,11 +598,14 @@ class Gui:
         self.root.mainloop()
 
     def _on_close(self) -> None:
-        try:
-            self.app.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        self.root.destroy()
+        # اگر «نوای تسک» فعال است، بستن = کوچک‌شدن (نه خروج)
+        tray_var = getattr(self, "tray_var", None)
+        if tray_var is not None and tray_var.get():
+            self._tray_start()
+            if self._tray_icon is not None:
+                self.root.withdraw()
+                return
+        self._quit()
 
 
 def _set_windows_startup(enabled: bool) -> None:
@@ -533,5 +640,5 @@ def _set_windows_startup(enabled: bool) -> None:
             target.unlink()
 
 
-def run(app) -> None:
-    Gui(app).run()
+def run(app, tray: bool = False) -> None:
+    Gui(app, start_in_tray=tray).run()

@@ -347,8 +347,10 @@ class WindowsBackend(PrinterBackend):
                     margin: int) -> None:
         """تصویر را با حفظ نسبت ابعاد در ناحیه‌ی چاپ می‌کشد.
 
-        pywin32 روی PyCDC متد StretchDIBits ندارد؛ از LoadPPMFile + Paint
-        (که در C از PaintDDB استفاده می‌کند) استفاده می‌کنیم.
+        منبع باید در DC سازگار با **صفحه** ساخته شود (نه پرینتر): در
+        پرینترهای تک‌رنک/کم‌رنگ، انتخاب bitmap سازگار صفحه در DC سازگار
+        پرینتر شکست می‌خورد و صفحه سفید چاپ می‌شد. تبدیل فرمت هنگام
+        StretchBlt روی خود GDI انجام می‌شود.
         """
         import io
 
@@ -367,19 +369,57 @@ class WindowsBackend(PrinterBackend):
         x = margin + (area_w - dst_w) // 2
         y = margin + (area_h - dst_h) // 2
 
-        bmp = win32ui.CreateBitmap()
-        # داده‌ی RGB خام بدون هدر — LoadPPMFile خودش برعکس‌سازی و ۳۲بیت‌سازی می‌کند
-        bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+        # بهترین حالت کشیدن + پالت برای درایورهای کم‌رنگ
         try:
-            bmp.Paint(
-                hDC,
-                (x, y, x + dst_w, y + dst_h),
-                (0, 0, src_w, src_h),
-                win32con.SRCCOPY,
-            )
+            win32gui.SetStretchBltMode(hDC.GetSafeHdc(), win32con.COLORONCOLOR)
+        except Exception:
+            pass
+        try:
+            hDC.RealizePalette()
+        except Exception:
+            pass
+
+        bmp = win32ui.CreateBitmap()
+        # داده‌ی RGB خام بدون هدر — LoadPPMFile خودش برعکس‌سازی می‌کند
+        bmp.LoadPPMFile(io.BytesIO(img.tobytes("raw", "RGB")), (src_w, src_h))
+        src_dc = hDC.CreateCompatibleDC()  # بدون آرگومان → سازگار با صفحه
+        drawn = False
+        try:
+            old = src_dc.SelectObject(bmp)
+            try:
+                hDC.StretchBlt(
+                    (x, y), (dst_w, dst_h),
+                    src_dc,
+                    (0, 0), (src_w, src_h),
+                    win32con.SRCCOPY,
+                )
+                drawn = True
+            finally:
+                if old is not None:
+                    src_dc.SelectObject(old)
+        except Exception as exc:  # noqa: BLE001
+            # پشتیبان: مسیر Paint اگر StretchBlt در درایوری شکست خورد
+            try:
+                bmp.Paint(
+                    hDC,
+                    (x, y, x + dst_w, y + dst_h),
+                    (0, 0, src_w, src_h),
+                    win32con.SRCCOPY,
+                )
+                drawn = True
+            except Exception:
+                raise PrintError(
+                    f"کشیدن تصویر روی پرینتر ناموفق بود: {exc}"
+                ) from exc
         finally:
+            try:
+                src_dc.DeleteDC()
+            except Exception:
+                pass
             # PyCBitmap متد DeleteObject ندارد؛ از win32gui استفاده می‌کنیم
             try:
                 win32gui.DeleteObject(bmp.GetHandle())
             except Exception:
                 pass
+        if not drawn:
+            raise PrintError("کشیدن تصویر روی پرینتر ناموفق بود")

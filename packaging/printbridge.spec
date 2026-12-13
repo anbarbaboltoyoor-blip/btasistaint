@@ -45,6 +45,11 @@ a = Analysis(
         "qrcode.image.styledpil",
         "qrcode.image.styles.moduledrawers",
         "PIL.ImageTk",
+        # نوای تسک (بارگذاری پویا دارد؛ باید صریح اضافه شود)
+        "pystray",
+        "pystray._base",
+        "pystray._util",
+        "pystray._win32",
     ] + extra_hiddenimports,
     hookspath=[],
     hooksconfig={},

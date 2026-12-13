@@ -122,3 +122,22 @@ class TestRender:
 def test_render_text_helper_yields_at_least_one_page():
     pages = list(render_text("تک‌خطی".encode("utf-8"), "draft"))
     assert len(pages) == 1
+
+
+def test_visible_ink_not_blank_page():
+    """متن رندرشده باید تیره باشد — وگرنه خروجی چاپ صفحه سفید می‌شود."""
+    pages = list(
+        render_text("سلام دنیا — PrintBridge test123".encode("utf-8"), "draft")
+    )
+    assert pages, "صفحه‌ای تولید نشد"
+    lo, _hi = pages[0].convert("L").getextrema()
+    assert lo < 80, f"متن تیره نیست (min={lo}) — خروجی، صفحه سفید می‌شود"
+
+
+def test_visible_ink_multi_page_pagination():
+    text = ("\n".join(f"خط شماره {i} با متن فارسی" for i in range(80))).encode("utf-8")
+    pages = list(render_text(text, "normal"))
+    assert len(pages) >= 2, "صفحه‌بندی انجام نشد"
+    for page in pages:
+        lo, _hi = page.convert("L").getextrema()
+        assert lo < 80

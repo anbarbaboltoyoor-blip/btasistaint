@@ -25,6 +25,7 @@ class Config:
     mdns_enabled: bool = True
     autostart_server: bool = True
     run_with_windows: bool = False
+    tray_mode: bool = False  # کوچک‌شدن به نوای تسک هنگام بستن پنجره
     last_printer: str = ""
     max_upload_mb: int = 100
     output_dir: str = ""  # فقط برای پلتفرم‌های غیر ویندوز (حالت توسعه)

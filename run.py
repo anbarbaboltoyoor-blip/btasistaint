@@ -76,6 +76,10 @@ def main() -> int:
         "--no-autostart", action="store_true",
         help="سرور را خودکار شروع نکن (فقط در حالت سرور)",
     )
+    parser.add_argument(
+        "--tray", action="store_true",
+        help="شروع در نوای تسک (پنجره کوچک‌شده در کنار ساعت)",
+    )
     args = parser.parse_args()
 
     from printbridge.app import Application
@@ -128,7 +132,7 @@ def main() -> int:
         return 0
 
     try:
-        run_gui(app)
+        run_gui(app, tray=args.tray)
     except Exception:
         _write_crash_log()
         return 1
