@@ -39,8 +39,8 @@ class Gui:
         self.app = app
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME_FA} — اشتراک پرینتر در شبکه")
-        self.root.geometry("620x580")
-        self.root.minsize(520, 480)
+        self.root.geometry("760x700")
+        self.root.minsize(660, 620)
         self._qr_photo = None
         self._last_urls: list[str] = []
         self._printer_names: list[str] = []
@@ -532,8 +532,10 @@ class Gui:
                     }.get(p.status, p.status)
                     if p.is_default:
                         status_fa += " · پیش‌فرض"
+                    # Tk باید-به-راستی-به-چپ (bidi) ندارد؛ متن باید
+                    # قبلاً شکل‌دهی/ترتیب‌بصری شده باشد (fa)
                     self.tree.insert(
-                        "", "end", values=(p.name, status_fa)
+                        "", "end", values=(fa(p.name), fa(status_fa))
                     )
                     self._printer_names.append(p.name)
                 # انتخاب مقصد

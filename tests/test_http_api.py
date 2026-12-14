@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -233,3 +234,69 @@ class TestIppOverHttp:
         assert status == 200
         resp = parse_message(body)
         assert resp.code == 0x0406
+
+    def test_ipp_android_completion_handshake(self, server):
+        """دست‌دادن تکمیل دقیقاً مثل اسپولر اندروید:
+        Print-Job ← پایان چاپ ← Get-Job-Attributes با job-uri (مسیر /job/N)
+        ← job-state=completed(9) ← Get-Jobs (not-completed) خالی."""
+        http, jobs, backend = server
+        status, _, body = post(
+            server,
+            "/ipp/print",
+            data=self._ipp_request(Op.PRINT_JOB, tiny_png()),
+            headers={"Content-Type": "application/ipp"},
+        )
+        assert status == 200
+        resp = parse_message(body)
+        assert resp.code == 0x0000
+        jg = resp.group(0x02)
+        job_id = jg.get("job-id").value
+        job_uri = jg.get("job-uri").value
+        assert job_uri.startswith("ipp://")
+
+        # صبر تا پایان چاپ
+        deadline = time.time() + 10
+        while time.time() < deadline and jobs.get(job_id).status not in (
+            "done",
+            "error",
+        ):
+            time.sleep(0.05)
+        assert jobs.get(job_id).status == "done"
+
+        # ۱) Get-Job-Attributes از طریق همان job-uri (مسیر /job/N)
+        path = re.sub(r"^ipp://[^/]+", "", job_uri) or "/ipp/print"
+        b = ResponseBuilder((2, 0), 2, Op.GET_JOB_ATTRIBUTES)
+        b.start_group(GRP_OPERATION)
+        b.add("attributes-charset", "utf-8", VT.CHARSET)
+        b.add("attributes-natural-language", "en", VT.NATURAL_LANGUAGE)
+        b.add("job-uri", job_uri, VT.URI)
+        status, _, body = post(
+            server,
+            path,
+            data=b.to_bytes(),
+            headers={"Content-Type": "application/ipp"},
+        )
+        assert status == 200
+        resp = parse_message(body)
+        assert resp.code == 0x0000
+        jg = resp.group(0x02)
+        assert jg is not None
+        assert jg.get("job-state").value == 9  # completed
+        assert jg.get("time-at-completed").value > 0
+
+        # ۲) Get-Jobs با which-jobs پیش‌فرض (not-completed) نباید کار را
+        # برگرداند — اندروید با ناپدیدشدن یا state=9 کار را تمام می‌بیند
+        b = ResponseBuilder((2, 0), 3, Op.GET_JOBS)
+        b.start_group(GRP_OPERATION)
+        b.add("attributes-charset", "utf-8", VT.CHARSET)
+        b.add("attributes-natural-language", "en", VT.NATURAL_LANGUAGE)
+        status, _, body = post(
+            server,
+            "/ipp/print",
+            data=b.to_bytes(),
+            headers={"Content-Type": "application/ipp"},
+        )
+        assert status == 200
+        resp = parse_message(body)
+        assert resp.code == 0x0000
+        assert resp.group(0x02) is None  # هیچ کار فعالی باقی نمانده
