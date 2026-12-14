@@ -65,6 +65,8 @@ class Op:
     PAUSE_PRINTER = 0x0010
     RESUME_PRINTER = 0x0011
     PURGE_JOBS = 0x0012
+    # PWG 5100.7 / CUPS — کلاینت‌های خانوادهٔ CUPS (اسپولر اندروید) استفاده می‌کنند
+    CLOSE_JOB = 0x003B
 
 
 class Status:

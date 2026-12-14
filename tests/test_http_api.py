@@ -300,3 +300,57 @@ class TestIppOverHttp:
         resp = parse_message(body)
         assert resp.code == 0x0000
         assert resp.group(0x02) is None  # هیچ کار فعالی باقی نمانده
+
+    def test_ipp_cups_job_uri_forms_and_close_job(self, server):
+        """اسپولر اندروید (بستهٔ CUPS) job-uri را با قالب /jobs/<id>
+        (نه /job/<id>) می‌سازد و بعد Close-Job (0x003B) می‌فرستند —
+        هر دو باید پاسخ درست بگیرند (ریشهٔ باگ «در حال پرینت» ماندن)."""
+        http, jobs, backend = server
+        status, _, body = post(
+            server,
+            "/ipp/print",
+            data=self._ipp_request(Op.PRINT_JOB, tiny_png()),
+            headers={"Content-Type": "application/ipp"},
+        )
+        assert status == 200
+        resp = parse_message(body)
+        assert resp.code == 0x0000
+        job_id = resp.group(0x02).get("job-id").value
+
+        # ۱) Get-Job-Attributes با job-uri قالب CUPS: .../jobs/<id>
+        for form, path in (
+            (f"ipp://127.0.0.1:631/jobs/{job_id}", f"/jobs/{job_id}"),
+            (f"ipp://127.0.0.1:631/job/{job_id}", f"/job/{job_id}"),
+        ):
+            b = ResponseBuilder((2, 0), 7, Op.GET_JOB_ATTRIBUTES)
+            b.start_group(GRP_OPERATION)
+            b.add("attributes-charset", "utf-8", VT.CHARSET)
+            b.add("attributes-natural-language", "en", VT.NATURAL_LANGUAGE)
+            b.add("job-uri", form, VT.URI)
+            status, _, body = post(
+                server,
+                path,
+                data=b.to_bytes(),
+                headers={"Content-Type": "application/ipp"},
+            )
+            assert status == 200
+            resp = parse_message(body)
+            assert resp.code == 0x0000, form
+            assert resp.group(0x02) is not None, form
+
+        # ۲) Close-Job باید successful-ok برگرداند (نه operation-not-supported)
+        b = ResponseBuilder((2, 0), 8, Op.CLOSE_JOB)
+        b.start_group(GRP_OPERATION)
+        b.add("attributes-charset", "utf-8", VT.CHARSET)
+        b.add("attributes-natural-language", "en", VT.NATURAL_LANGUAGE)
+        b.add("job-uri", f"ipp://127.0.0.1:631/jobs/{job_id}", VT.URI)
+        status, _, body = post(
+            server,
+            f"/jobs/{job_id}",
+            data=b.to_bytes(),
+            headers={"Content-Type": "application/ipp"},
+        )
+        assert status == 200
+        resp = parse_message(body)
+        assert resp.code == 0x0000
+        assert resp.group(0x02) is not None

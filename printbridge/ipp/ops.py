@@ -49,6 +49,7 @@ SUPPORTED_OPERATIONS = [
     Op.GET_JOB_ATTRIBUTES,
     Op.GET_JOBS,
     Op.GET_PRINTER_ATTRIBUTES,
+    Op.CLOSE_JOB,
 ]
 
 # نگاشت print-quality (enum) به کیفیت داخلی
@@ -127,6 +128,8 @@ class IppHandler:
                 return self._get_job_attributes(msg, charset)
             if op_id == Op.GET_JOBS:
                 return self._get_jobs(msg, charset)
+            if op_id == Op.CLOSE_JOB:
+                return self._close_job(msg, charset)
             return self._error(
                 version,
                 req_id,
@@ -193,7 +196,9 @@ class IppHandler:
         base = _uri_base(self._printer_uri(msg)) or _uri_base(
             f"ipp://{self.host_provider()[1]}:{self.host_provider()[2]}/x"
         )
-        return f"{base}/job/{job_id}"
+        # قرارداد CUPS: /jobs/<id> — کلاینت‌های خانوادهٔ CUPS (اسپولر
+        # اندروید) همین قالب را برای poll وضعیت می‌سازند
+        return f"{base}/jobs/{job_id}"
 
     def _check_template(self, msg: Message) -> tuple[int, str, str, int, list[str]]:
         """بررسی صفت‌های قالب چاپ.
@@ -613,7 +618,8 @@ class IppHandler:
         if job_id is None:
             job_uri = msg.op("job-uri")
             if isinstance(job_uri, str):
-                m = re.search(r"/job/(\d+)", job_uri)
+                # هر دو قالب: /jobs/<id> (CUPS — اسپولر اندروید) و /job/<id>
+                m = re.search(r"/jobs?/(\d+)", job_uri)
                 if m:
                     job_id = int(m.group(1))
         if job_id is None:
@@ -622,3 +628,19 @@ class IppHandler:
             return self.jobs.get(int(job_id))
         except (TypeError, ValueError):
             return None
+
+    def _close_job(self, msg: Message, charset: str) -> bytes:
+        """Close-Job (0x003B): پایان بستن سند — برای جریان Create-Job/Send.
+
+        سند قبلاً با Send-Document به صف رفته؛ اینجا فقط تأیید می‌دهیم
+        (کلاینت‌های CUPSی مثل اسپولر اندروید بدون پاسخ 0x0000 شغل را
+        ناتمام فرض می‌کنند).
+        """
+        job = self._find_job(msg)
+        if job is None:
+            return self._error(
+                msg.version, msg.request_id, Status.CLIENT_NOT_FOUND, charset=charset
+            )
+        b = self._ok(msg, charset)
+        self._job_group(b, msg, job)
+        return b.to_bytes()
