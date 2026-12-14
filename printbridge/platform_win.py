@@ -662,17 +662,17 @@ class WindowsBackend(PrinterBackend):
             ret = WindowsBackend._stretch_dibits(hDC, img, x, y, dst_w, dst_h)
             WindowsBackend._log_line(f"STRETCHDIBITS ret={ret} rect={rect}")
             if ret != 0:
+                # ملاک موفقیت، ret>0 از قرارداد StretchDIBits است. خواندن
+                # پیکسل روی بعضی درایورها (HP) حین ضبط EMF همیشه سفید برمی
+                # گرداند و باعث خطای کاذب می‌شد — فقط برای لاگ استفاده می‌شود
                 verdict = WindowsBackend._verify_draw(hDC, img, x, y, dst_w, dst_h)
-                if verdict in ("match", "unknown"):
-                    if verdict == "unknown":
-                        insurance_paint()
-                    WindowsBackend._log_line(
-                        f"DRAW method=stretchdibits verdict={verdict} rect={rect}"
-                    )
-                    return
+                insurance_paint()
+                note = " (readback-unreliable)" if verdict == "mismatch" else ""
                 WindowsBackend._log_line(
-                    f"DRAW stretchdibits verdict=mismatch → fallback"
+                    f"DRAW method=stretchdibits verdict={verdict}{note} rect={rect}"
                 )
+                return
+            WindowsBackend._log_line(f"STRETCHDIBITS ret=0 → fallback")
         except Exception as exc:  # noqa: BLE001
             WindowsBackend._log_line(f"STRETCHDIBITS ERR {exc!r} rect={rect}")
 
@@ -731,11 +731,10 @@ class WindowsBackend(PrinterBackend):
         insurance_paint()
 
         verdict = WindowsBackend._verify_draw(hDC, img, x, y, dst_w, dst_h)
+        note = " (readback-unreliable)" if verdict == "mismatch" else ""
         WindowsBackend._log_line(
-            f"DRAW method={method}+insurance verdict={verdict} rect={rect}"
+            f"DRAW method={method}+insurance verdict={verdict}{note} rect={rect}"
         )
-        if verdict == "mismatch":
-            raise PrintError(
-                "محتوا روی پرینتر ننشست (پرینتر/درایور شما این روش ترسیم را "
-                "پشتیبانی نمی‌کند). جزئیات در %TEMP%\\printbridge-print.log"
-            )
+        # mismatch دیگر خطا نمی‌دهد: خواندن پیکسل حین ضبط EMF قابل‌اعتماد
+        # نیست (شواهد میدانی: نوسان unknown/mismatch روی یک پرینتر در حالی
+        # که چاپ واقعی درست بود) — اینجا فقط مسیر واقعاً شکست‌خورده بالا می‌آید
